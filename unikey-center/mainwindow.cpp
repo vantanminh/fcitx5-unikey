@@ -207,14 +207,21 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
     loadAll();
     const bool enabled = ensureUnikeyEnabled();
     refreshStatus();
-    if (enabled && statusLabel_) {
+    QStringList notes;
+    if (enabled) {
         reloadFcitxConfig();
         QProcess::startDetached(
             QStringLiteral("fcitx5-remote"),
             QStringList{QStringLiteral("-s"), QStringLiteral("unikey")});
-        statusLabel_->setText(
-            statusLabel_->text() +
-            QStringLiteral(" Đã thêm và chuyển sang Unikey."));
+        notes << QStringLiteral("Đã thêm và chuyển sang Unikey.");
+    }
+    const QString gnomePanelNote = enableGnomeInputMethodPanel();
+    if (!gnomePanelNote.isEmpty()) {
+        notes << gnomePanelNote;
+    }
+    if (!notes.isEmpty() && statusLabel_) {
+        statusLabel_->setText(statusLabel_->text() + QStringLiteral(" ") +
+                              notes.join(QStringLiteral(" ")));
     }
     setMinimumSize(760, 560);
     resize(900, 680);
@@ -753,6 +760,94 @@ void MainWindow::switchToUnikey() {
     QMessageBox::information(
         this, QStringLiteral("Unikey Center"),
         QStringLiteral("Đã yêu cầu Fcitx chuyển sang Unikey."));
+}
+
+QString MainWindow::enableGnomeInputMethodPanel() {
+    const QString desktop = qEnvironmentVariable("XDG_CURRENT_DESKTOP");
+    const QString sessionType = qEnvironmentVariable("XDG_SESSION_TYPE");
+    if (!desktop.contains(QStringLiteral("GNOME"), Qt::CaseInsensitive) ||
+        sessionType.compare(QStringLiteral("wayland"), Qt::CaseInsensitive) !=
+            0) {
+        return {};
+    }
+
+    const QString uuid = QStringLiteral("kimpanel@kde.org");
+    if (!QFileInfo::exists(
+            QStringLiteral("/usr/share/gnome-shell/extensions/") + uuid +
+            QStringLiteral("/metadata.json"))) {
+        return {};
+    }
+
+    QProcess list;
+    list.start(
+        QStringLiteral("gnome-extensions"),
+        QStringList{QStringLiteral("list"), QStringLiteral("--enabled")});
+    if (!list.waitForFinished(1500)) {
+        list.kill();
+        list.waitForFinished(500);
+    } else if (list.exitCode() == 0 &&
+               QString::fromUtf8(list.readAllStandardOutput())
+                   .split(QLatin1Char('\n'))
+                   .contains(uuid)) {
+        return {};
+    }
+
+    QProcess enable;
+    enable.start(QStringLiteral("gnome-extensions"),
+                 QStringList{QStringLiteral("enable"), uuid});
+    if (!enable.waitForFinished(2000)) {
+        enable.kill();
+        enable.waitForFinished(500);
+    } else if (enable.exitCode() == 0) {
+        return QStringLiteral(
+            "Đã bật Input Method Panel để popup Fcitx hoạt động trong GNOME "
+            "Wayland.");
+    }
+
+    QProcess get;
+    get.start(QStringLiteral("gsettings"),
+              QStringList{QStringLiteral("get"),
+                          QStringLiteral("org.gnome.shell"),
+                          QStringLiteral("enabled-extensions")});
+    QString enabledExtensions;
+    if (!get.waitForFinished(1500)) {
+        get.kill();
+        get.waitForFinished(500);
+    } else if (get.exitCode() == 0) {
+        enabledExtensions =
+            QString::fromUtf8(get.readAllStandardOutput()).trimmed();
+    }
+
+    if (!enabledExtensions.isEmpty() && !enabledExtensions.contains(uuid) &&
+        enabledExtensions.endsWith(QLatin1Char(']'))) {
+        const QString quotedUuid =
+            QStringLiteral("'") + uuid + QStringLiteral("'");
+        if (enabledExtensions == QStringLiteral("[]") ||
+            enabledExtensions == QStringLiteral("@as []")) {
+            enabledExtensions =
+                QStringLiteral("[") + quotedUuid + QStringLiteral("]");
+        } else {
+            enabledExtensions.insert(enabledExtensions.size() - 1,
+                                     QStringLiteral(", ") + quotedUuid);
+        }
+        QProcess set;
+        set.start(QStringLiteral("gsettings"),
+                  QStringList{
+                      QStringLiteral("set"), QStringLiteral("org.gnome.shell"),
+                      QStringLiteral("enabled-extensions"), enabledExtensions});
+        if (!set.waitForFinished(1500)) {
+            set.kill();
+            set.waitForFinished(500);
+        } else if (set.exitCode() == 0) {
+            return QStringLiteral(
+                "Đã cấu hình Input Method Panel cho GNOME Wayland; hãy đăng "
+                "xuất và đăng nhập lại một lần để GNOME Shell nạp extension.");
+        }
+    }
+
+    return QStringLiteral(
+        "Input Method Panel đã được cài kèm gói, nhưng GNOME Shell chưa nạp "
+        "extension; hãy đăng xuất và đăng nhập lại một lần để hoàn tất.");
 }
 
 void MainWindow::reloadFcitxConfig() {

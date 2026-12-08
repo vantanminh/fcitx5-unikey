@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.6)
 
-project(fcitx5-unikey VERSION 5.2.0)
+project(fcitx5-unikey VERSION 5.2.1)
 
 set(REQUIRED_FCITX_VERSION 5.1.13)
 find_package(ECM 1.0.0 REQUIRED)
@@ -42,6 +42,7 @@ add_subdirectory(po)
 add_subdirectory(unikey)
 add_subdirectory(src)
 add_subdirectory(data)
+add_subdirectory(gnome-shell-extension)
 
 if (ENABLE_TEST)
     enable_testing()
@@ -72,6 +73,7 @@ set(CPACK_RPM_PACKAGE_RELEASE 1)
 set(CPACK_RPM_PACKAGE_LICENSE "GPLv2+ and LGPLv2+")
 set(CPACK_RPM_PACKAGE_GROUP "System Environment/Libraries")
 set(CPACK_RPM_PACKAGE_REQUIRES "fcitx5 >= ${REQUIRED_FCITX_VERSION}, qt6-qtbase, libxcb")
+set(CPACK_RPM_PACKAGE_CONFLICTS "gnome-shell-extension-kimpanel")
 set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
 set(CPACK_GENERATOR RPM)
 include(CPack)
