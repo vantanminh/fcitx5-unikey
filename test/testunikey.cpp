@@ -2101,8 +2101,8 @@ void testDirectCommit(Instance *instance) {
 }
 
 void testDirectCommitCorrectionDelay(
-    Instance *instance, std::unique_ptr<EventSourceTime> &exitTimer) {
-    instance->eventDispatcher().schedule([instance, &exitTimer]() {
+    Instance *instance, std::unique_ptr<EventSource> &exitWatcher) {
+    instance->eventDispatcher().schedule([instance, &exitWatcher]() {
         auto *unikey = instance->addonManager().addon("unikey", true);
         FCITX_ASSERT(unikey);
         auto *testfrontend = instance->addonManager().addon("testfrontend");
@@ -2128,13 +2128,19 @@ void testDirectCommitCorrectionDelay(
             testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(key), false);
         }
 
-        // Let the two delayed correction phases finish before exiting.
-        exitTimer = instance->eventLoop().addTimeEvent(
-            CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + 150000, 0,
-            [instance](EventSourceTime *, uint64_t) {
+        // Keep the loop alive with a post event and stop it after the two
+        // delayed correction phases have had enough wall-clock time. Unlike a
+        // one-shot timer, this also guarantees the test process can exit even
+        // if a regression prevents the correction timer from firing.
+        const auto start = now(CLOCK_MONOTONIC);
+        exitWatcher = instance->eventLoop().addPostEvent(
+            [instance, start](EventSource *) {
+                if (now(CLOCK_MONOTONIC) - start < 200000) {
+                    return true;
+                }
                 instance->eventDispatcher().detach();
                 instance->exit();
-                return true;
+                return false;
             });
     });
 }
@@ -2244,12 +2250,12 @@ int main() {
     Instance instance(FCITX_ARRAY_SIZE(argv), argv);
     instance.addonManager().registerDefaultLoader(nullptr);
     setup(&instance);
-    std::unique_ptr<EventSourceTime> exitTimer;
+    std::unique_ptr<EventSource> exitWatcher;
     testBasic(&instance);
     testType(&instance);
     testDirectCommit(&instance);
     testInvalidConsonant(&instance);
-    testDirectCommitCorrectionDelay(&instance, exitTimer);
+    testDirectCommitCorrectionDelay(&instance, exitWatcher);
     instance.exec();
 
     return 0;

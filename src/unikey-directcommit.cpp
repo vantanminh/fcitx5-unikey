@@ -317,16 +317,12 @@ void DirectCommit::continuePending() {
 }
 
 void DirectCommit::armTimer(uint64_t usec) {
-    auto when = now(CLOCK_MONOTONIC) + usec;
-    if (timer_) {
-        timer_->setTime(when);
-        timer_->setOneShot();
-        // One-shot timers are disabled before their callback runs. Setting
-        // one-shot again also re-enables the timer on both event backends.
-        return;
-    }
+    // Create a fresh source for every phase. Besides being simpler, this is
+    // safe because fcitx event sources may be destroyed from their callback.
+    timer_.reset();
     timer_ = engine_->instance()->eventLoop().addTimeEvent(
-        CLOCK_MONOTONIC, when, 0, [this](EventSourceTime *, uint64_t) {
+        CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + usec, 0,
+        [this](EventSourceTime *, uint64_t) {
             continuePending();
             return true;
         });
