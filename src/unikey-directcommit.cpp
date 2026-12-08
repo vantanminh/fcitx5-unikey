@@ -29,6 +29,13 @@
 
 namespace fcitx {
 
+namespace {
+constexpr uint64_t PreDeleteDelayUsec = 20000;
+constexpr uint64_t BrowserCleanupDelayUsec = 10000;
+constexpr uint64_t MinimumPostDeleteDelayUsec = 30000;
+constexpr uint64_t PerBackspaceDelayUsec = 5000;
+} // namespace
+
 DirectCommit::DirectCommit(UnikeyEngine *engine, InputContext *ic,
                            std::function<void(KeyEvent &)> processKey)
     : engine_(engine), ic_(ic), processKey_(std::move(processKey)) {}
@@ -82,7 +89,7 @@ bool DirectCommit::passBackspace(const std::string &text) {
 void DirectCommit::commit(const std::string &text) {
     if (waiting_ && !replaying_) {
         // Focus change or similar, don't wait any longer.
-        flush();
+        finishPendingNow();
     }
     update(text);
     committedStr_.clear();
@@ -99,6 +106,11 @@ void DirectCommit::cancelPending() {
     waiting_ = false;
     fakeBackspace_ = 0;
     pendingCommit_.clear();
+    pendingDeleteText_.clear();
+    pendingDeleteCount_ = 0;
+    pendingPhase_ = 0;
+    browserCleanup_ = false;
+    browserCleanupCommitted_ = false;
     queue_.clear();
     if (timer_) {
         timer_->setEnabled(false);
@@ -126,6 +138,7 @@ void DirectCommit::update(const std::string &text) {
     }
     auto toDelete = utf8::length(oldIter, committedEnd);
     std::string toCommit(newIter, text.end());
+    std::string deletedText(oldIter, committedEnd);
     committedStr_ = text;
     if (toDelete == 0 && waiting_) {
         pendingCommit_ += toCommit;
@@ -140,63 +153,29 @@ void DirectCommit::update(const std::string &text) {
 
     if (waiting_) {
         // Should not happen since keys are queued while waiting.
-        flush();
+        finishPendingNow();
     }
-    const uint64_t delay = *engine_->config().directCommitDelay * 1000ULL;
+
     auto mode = inputMode();
-    if (mode == InputMode::SurroundingText) {
-        if (ic_->capabilityFlags().test(CapabilityFlag::SurroundingText)) {
-            ic_->deleteSurroundingText(-static_cast<int>(toDelete), toDelete);
-            if (!toCommit.empty()) {
-                ic_->commitString(toCommit);
-            }
-            return;
-        }
-        // Client doesn't support it, fall back to forwarding keys.
-        mode = InputMode::ForwardKeyEventI;
-    }
     if (mode == InputMode::ForwardAsCommit) {
         // Terminals turn "\b" into ^H which the shell treats as BackSpace.
         ic_->commitString(std::string(toDelete, '\b') + toCommit);
         return;
     }
-    if (mode == InputMode::ForwardKeyEventII) {
-        // Select the old text, the commit replaces the selection.
-        const Key left(FcitxKey_Left, KeyState::Shift, 113);
-        ic_->forwardKey(Key(FcitxKey_Shift_L, KeyStates(), 50), false);
-        for (size_t i = 0; i < toDelete; i++) {
-            ic_->forwardKey(left, false);
-            ic_->forwardKey(left, true);
-        }
-        ic_->forwardKey(Key(FcitxKey_Shift_L, KeyState::Shift, 50), true);
-        if (toCommit.empty()) {
-            forwardBackspace(1);
-        } else {
-            ic_->commitString(toCommit);
-        }
-        return;
-    }
-    if (delay == 0 && mode != InputMode::XTestFakeKeyEvent) {
-        // Client applies forwarded keys and commits in order, no need to wait.
-        forwardBackspace(toDelete);
-        if (!toCommit.empty()) {
-            ic_->commitString(toCommit);
-        }
-        return;
-    }
-    // Like ibus-bamboo, the new text must not be committed before the
-    // client has applied the BackSpace, otherwise the order gets mixed up.
+
+    // Browser address bars often keep an autocompletion selection after the
+    // first commit. A plain BackSpace would delete that selection instead of
+    // the character that needs correction. Committing and then removing one
+    // space first clears the selection, matching ibus-bamboo's workaround.
+    browserCleanup_ = ic_->capabilityFlags().test(CapabilityFlag::Url) &&
+                      mode != InputMode::ForwardKeyEventII;
+    browserCleanupCommitted_ = false;
+    pendingDeleteCount_ = toDelete + (browserCleanup_ ? 1 : 0);
+    pendingDeleteText_ = std::move(deletedText);
     pendingCommit_ = std::move(toCommit);
     waiting_ = true;
-    if (mode == InputMode::XTestFakeKeyEvent &&
-        engine_->sendFakeBackspace(toDelete)) {
-        fakeBackspace_ = toDelete;
-        // Fallback in case some BackSpace never comes back to us.
-        armTimer(delay + 300000);
-        return;
-    }
-    forwardBackspace(toDelete);
-    armTimer(delay + toDelete * 5000);
+    pendingPhase_ = 1;
+    armTimer(PreDeleteDelayUsec);
 }
 
 void DirectCommit::forwardBackspace(size_t n) {
@@ -209,16 +188,142 @@ void DirectCommit::forwardBackspace(size_t n) {
     }
 }
 
-void DirectCommit::armTimer(uint64_t usec) {
-    auto when = now(CLOCK_MONOTONIC) + usec;
-    if (timer_) {
-        timer_->setTime(when);
-        timer_->setOneShot();
+void DirectCommit::forwardShiftLeft(size_t n) {
+    // Select the old text, the following commit replaces the selection.
+    const Key left(FcitxKey_Left, KeyState::Shift, 113);
+    ic_->forwardKey(Key(FcitxKey_Shift_L, KeyStates(), 50), false);
+    for (size_t i = 0; i < n; i++) {
+        ic_->forwardKey(left, false);
+        ic_->forwardKey(left, true);
+    }
+    ic_->forwardKey(Key(FcitxKey_Shift_L, KeyState::Shift, 50), true);
+}
+
+bool DirectCommit::canUseSurroundingDelete() const {
+    if (!ic_->capabilityFlags().test(CapabilityFlag::SurroundingText) ||
+        ic_->capabilityFlags().test(CapabilityFlag::Url) ||
+        pendingDeleteText_.empty()) {
+        return false;
+    }
+    // IBus clients may advertise surrounding text while ignoring deletion.
+    // Native Wayland input method clients implement it through the protocol.
+    if (std::string_view(ic_->frontend()).substr(0, 7) != "wayland") {
+        return false;
+    }
+
+    const auto &surrounding = ic_->surroundingText();
+    if (!surrounding.isValid()) {
+        return false;
+    }
+    const auto &text = surrounding.text();
+    const auto length = utf8::lengthValidated(text);
+    const auto cursor = surrounding.cursor();
+    if (length == utf8::INVALID_LENGTH || cursor < 0 || cursor > length) {
+        return false;
+    }
+    const auto cursorBytes = utf8::ncharByteLength(text.begin(), cursor);
+    if (cursorBytes < 0 ||
+        static_cast<size_t>(cursorBytes) < pendingDeleteText_.size()) {
+        return false;
+    }
+    return text.compare(cursorBytes - pendingDeleteText_.size(),
+                        pendingDeleteText_.size(), pendingDeleteText_) == 0;
+}
+
+uint64_t DirectCommit::postDeleteDelay(size_t n) const {
+    const uint64_t configured =
+        static_cast<uint64_t>(*engine_->config().directCommitDelay) * 1000ULL;
+    const uint64_t base = configured > MinimumPostDeleteDelayUsec
+                              ? configured
+                              : MinimumPostDeleteDelayUsec;
+    return base + n * PerBackspaceDelayUsec;
+}
+
+size_t DirectCommit::performPendingDelete() {
+    const size_t count = pendingDeleteCount_;
+    if (count == 0) {
+        return 0;
+    }
+    pendingDeleteCount_ = 0;
+
+    auto mode = inputMode();
+    if (mode == InputMode::SurroundingText) {
+        if (canUseSurroundingDelete()) {
+            ic_->deleteSurroundingText(-static_cast<int>(count), count);
+            return count;
+        }
+        // The surrounding text cache is not synchronized yet or the frontend
+        // does not reliably implement deletion. Forwarded keys are ordered the
+        // same way as real typing and do not depend on that cache.
+        mode = InputMode::ForwardKeyEventI;
+    }
+    if (mode == InputMode::ForwardKeyEventII) {
+        forwardShiftLeft(count);
+        if (pendingCommit_.empty()) {
+            // Shift+Left only selects the old text. Without replacement text
+            // it still needs one BackSpace to remove the selection.
+            forwardBackspace(1);
+        }
+        return count;
+    }
+    if (mode == InputMode::XTestFakeKeyEvent &&
+        engine_->sendFakeBackspace(count)) {
+        fakeBackspace_ = count;
+        return count;
+    }
+    forwardBackspace(count);
+    return count;
+}
+
+void DirectCommit::finishPendingNow() {
+    if (!waiting_) {
         return;
     }
+    if (pendingPhase_ == 1 || pendingPhase_ == 2) {
+        if (browserCleanup_ && !browserCleanupCommitted_) {
+            ic_->commitString(" ");
+            browserCleanupCommitted_ = true;
+        }
+        performPendingDelete();
+    }
+    pendingPhase_ = 3;
+    flush();
+}
+
+void DirectCommit::continuePending() {
+    if (!waiting_) {
+        return;
+    }
+    if (pendingPhase_ == 1) {
+        if (browserCleanup_ && !browserCleanupCommitted_) {
+            ic_->commitString(" ");
+            browserCleanupCommitted_ = true;
+            pendingPhase_ = 2;
+            armTimer(BrowserCleanupDelayUsec);
+            return;
+        }
+        const auto deleted = performPendingDelete();
+        pendingPhase_ = 3;
+        armTimer(postDeleteDelay(deleted));
+        return;
+    }
+    if (pendingPhase_ == 2) {
+        const auto deleted = performPendingDelete();
+        pendingPhase_ = 3;
+        armTimer(postDeleteDelay(deleted));
+        return;
+    }
+    flush();
+}
+
+void DirectCommit::armTimer(uint64_t usec) {
+    // Create a fresh source for every phase. Besides being simpler, this is
+    // safe because fcitx event sources may be destroyed from their callback.
+    timer_.reset();
     timer_ = engine_->instance()->eventLoop().addTimeEvent(
-        CLOCK_MONOTONIC, when, 0, [this](EventSourceTime *, uint64_t) {
-            flush();
+        CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + usec, 0,
+        [this](EventSourceTime *, uint64_t) {
+            continuePending();
             return true;
         });
 }
@@ -229,6 +334,11 @@ void DirectCommit::flush() {
     }
     waiting_ = false;
     fakeBackspace_ = 0;
+    pendingDeleteCount_ = 0;
+    pendingDeleteText_.clear();
+    pendingPhase_ = 0;
+    browserCleanup_ = false;
+    browserCleanupCommitted_ = false;
     if (timer_) {
         timer_->setEnabled(false);
     }
