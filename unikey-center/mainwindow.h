@@ -59,6 +59,7 @@ private:
     bool saveKeymap();
     void refreshStatus();
     bool ensureUnikeyEnabled();
+    QString enableGnomeInputMethodPanel();
     void switchToUnikey();
     void restartFcitx();
     void reloadFcitxConfig();
