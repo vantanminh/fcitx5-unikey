@@ -1259,11 +1259,12 @@ void MainWindow::startUpdateDownload() {
 void MainWindow::installUpdate(const QString &path) {
     const QString pkexec =
         QStandardPaths::findExecutable(QStringLiteral("pkexec"));
-    if (pkexec.isEmpty()) {
+    const QString dnf = QStandardPaths::findExecutable(QStringLiteral("dnf"));
+    if (pkexec.isEmpty() || dnf.isEmpty()) {
         updateButton_->setEnabled(true);
         updateLabel_->setText(
-            QStringLiteral("Không tìm thấy pkexec để xin quyền cài đặt. Mở bản "
-                           "phát hành và cài RPM thủ công."));
+            QStringLiteral("Không tìm thấy pkexec/dnf để cài đặt. Mở bản phát "
+                           "hành và cài RPM thủ công."));
         return;
     }
 
@@ -1312,8 +1313,7 @@ void MainWindow::installUpdate(const QString &path) {
                     QStringLiteral("Cập nhật thành công. Hãy đóng và mở lại "
                                    "Unikey Center."));
             });
-    installProcess_->start(pkexec, QStringList{QStringLiteral("dnf"),
-                                               QStringLiteral("install"),
+    installProcess_->start(pkexec, QStringList{dnf, QStringLiteral("install"),
                                                QStringLiteral("-y"), path});
 }
 
