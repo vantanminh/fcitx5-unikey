@@ -8,6 +8,7 @@
 #include "testfrontend_public.h"
 #include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/capabilityflags.h>
+#include <fcitx-utils/event.h>
 #include <fcitx-utils/eventdispatcher.h>
 #include <fcitx-utils/key.h>
 #include <fcitx-utils/keysym.h>
@@ -2099,6 +2100,44 @@ void testDirectCommit(Instance *instance) {
     });
 }
 
+void testDirectCommitCorrectionDelay(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *unikey = instance->addonManager().addon("unikey", true);
+        FCITX_ASSERT(unikey);
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        ic->focusIn();
+        instance->setCurrentInputMethod(ic, "unikey", false);
+
+        RawConfig config;
+        config.setValueByPath("InputMode", "ForwardKeyEvent I (BackSpace)");
+        config.setValueByPath("InputMethod", "Telex");
+        config.setValueByPath("OutputCharset", "XUTF8");
+        config.setValueByPath("Macro", "False");
+        unikey->setConfig(config);
+
+        // The replacement is intentionally delayed until forwarded BackSpace
+        // has had time to reach the client. This ordering is what prevents
+        // Chrome from keeping the old "a" and producing "aâ".
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("a");
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("â");
+        for (const char *key : {"a", "a"}) {
+            testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(key), false);
+        }
+
+        // Let the two delayed correction phases finish before exiting.
+        instance->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + 150000, 0,
+            [instance](EventSourceTime *, uint64_t) {
+                instance->eventDispatcher().detach();
+                instance->exit();
+                return true;
+            });
+    });
+}
+
 void testInvalidConsonant(Instance *instance) {
     instance->eventDispatcher().schedule([instance]() {
         auto *unikey = instance->addonManager().addon("unikey", true);
@@ -2208,10 +2247,7 @@ int main() {
     testType(&instance);
     testDirectCommit(&instance);
     testInvalidConsonant(&instance);
-    instance.eventDispatcher().schedule([&instance]() {
-        instance.eventDispatcher().detach();
-        instance.exit();
-    });
+    testDirectCommitCorrectionDelay(&instance);
     instance.exec();
 
     return 0;

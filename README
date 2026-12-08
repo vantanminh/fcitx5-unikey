@@ -17,9 +17,11 @@ The RPM contains the Fcitx input-method engine, Unikey Center, and the
 Input Method Panel GNOME Shell extension used for the Fcitx popup on GNOME
 Wayland. Unikey Center is a desktop application for changing the input method,
 input mode, per-application rules, macros, keymap and checking GitHub Releases
-for updates. Opening Unikey Center once adds Unikey to the user's Fcitx
-profile, switches to it automatically, and enables Input Method Panel on GNOME
-Wayland when possible. If GNOME Shell has not loaded newly installed system
+for updates. When a newer release is available, Unikey Center can download the
+matching Fedora RPM and install it directly after the user confirms the
+administrator password. Opening Unikey Center once adds Unikey to the user's
+Fcitx profile, switches to it automatically, and enables Input Method Panel on
+GNOME Wayland when possible. If GNOME Shell has not loaded newly installed system
 extensions yet, log out and log back in once; the Fcitx Wayland warning should
 then stop appearing.
 

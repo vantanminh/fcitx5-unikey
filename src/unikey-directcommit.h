@@ -92,6 +92,14 @@ private:
     void handleModeListKey(KeyEvent &keyEvent);
     void armTimer(uint64_t usec);
     void forwardBackspace(size_t n);
+    void forwardShiftLeft(size_t n);
+    // Send the pending deletion after the client has had time to apply the
+    // previous commit. This ordering is required by browser address bars.
+    size_t performPendingDelete();
+    void finishPendingNow();
+    void continuePending();
+    bool canUseSurroundingDelete() const;
+    uint64_t postDeleteDelay(size_t n) const;
     // Commit text held back by BackSpace and replay queued keys.
     void flush();
     void queueKey(const Key &key, bool isRelease, bool processed);
@@ -103,6 +111,12 @@ private:
     std::string committedStr_;
     // Text to commit once pending BackSpace are applied by the client.
     std::string pendingCommit_;
+    // Text expected before the cursor when deleting through surrounding text.
+    std::string pendingDeleteText_;
+    size_t pendingDeleteCount_ = 0;
+    int pendingPhase_ = 0;
+    bool browserCleanup_ = false;
+    bool browserCleanupCommitted_ = false;
     bool waiting_ = false;
     int fakeBackspace_ = 0;
     struct QueuedKey {

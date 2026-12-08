@@ -16,7 +16,10 @@
 #include <QMainWindow>
 #include <QMap>
 #include <QNetworkAccessManager>
+#include <QNetworkReply>
 #include <QPlainTextEdit>
+#include <QProcess>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTableWidget>
@@ -64,7 +67,10 @@ private:
     void restartFcitx();
     void reloadFcitxConfig();
     void checkUpdates();
+    void startUpdateDownload();
+    void installUpdate(const QString &path);
     void openReleasePage();
+    QString osReleaseValue(const QString &key) const;
     void addMacroRow(const QString &macro = {}, const QString &text = {});
     void addAppModeRow(const QString &app = {}, const QString &mode = {});
     QString configDir() const;
@@ -78,10 +84,18 @@ private:
     QNetworkAccessManager network_;
     QString latestReleaseUrl_ = QStringLiteral(
         "https://github.com/vantanminh/fcitx5-unikey/releases/latest");
+    QString updateAssetUrl_;
+    QString updateAssetName_;
+    QString updateAssetDigest_;
+    qint64 updateAssetSize_ = 0;
 
     QLabel *statusLabel_ = nullptr;
     QLabel *updateLabel_ = nullptr;
     QPushButton *releaseButton_ = nullptr;
+    QPushButton *updateButton_ = nullptr;
+    QProgressBar *updateProgress_ = nullptr;
+    QNetworkReply *downloadReply_ = nullptr;
+    QProcess *installProcess_ = nullptr;
 
     QComboBox *inputMethodBox_ = nullptr;
     QComboBox *charsetBox_ = nullptr;

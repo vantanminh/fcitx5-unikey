@@ -8,6 +8,7 @@
 #include "charset.h"
 #include "vnconv.h"
 #include <QApplication>
+#include <QCryptographicHash>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFile>
@@ -18,16 +19,20 @@
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QListWidget>
 #include <QMessageBox>
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QStackedWidget>
 #include <QStandardPaths>
-#include <QTabWidget>
+#include <QSysInfo>
+#include <QTimer>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QVersionNumber>
@@ -223,66 +228,203 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent) {
         statusLabel_->setText(statusLabel_->text() + QStringLiteral(" ") +
                               notes.join(QStringLiteral(" ")));
     }
-    setMinimumSize(760, 560);
-    resize(900, 680);
+    setMinimumSize(900, 620);
+    resize(1040, 720);
+    QTimer::singleShot(600, this, &MainWindow::checkUpdates);
 }
 
 MainWindow::~MainWindow() = default;
 
 void MainWindow::buildUi() {
-    auto *tabs = new QTabWidget(this);
-    tabs->addTab(buildOverviewTab(), QStringLiteral("Tổng quan"));
-    tabs->addTab(buildSettingsTab(), QStringLiteral("Cài đặt gõ"));
-    tabs->addTab(buildAppModeTab(), QStringLiteral("Ứng dụng"));
-    tabs->addTab(buildMacroTab(), QStringLiteral("Macro"));
-    tabs->addTab(buildKeymapTab(), QStringLiteral("Keymap"));
-    setCentralWidget(tabs);
+    auto *central = new QWidget(this);
+    auto *layout = new QHBoxLayout(central);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+
+    auto *sidebar = new QListWidget(central);
+    sidebar->setObjectName(QStringLiteral("sidebar"));
+    sidebar->setFixedWidth(188);
+    sidebar->setSpacing(4);
+    sidebar->setFocusPolicy(Qt::NoFocus);
+    sidebar->addItems({QStringLiteral("Tổng quan"),
+                       QStringLiteral("Cài đặt gõ"), QStringLiteral("Ứng dụng"),
+                       QStringLiteral("Macro"), QStringLiteral("Keymap")});
+
+    auto *stack = new QStackedWidget(central);
+    stack->setObjectName(QStringLiteral("contentStack"));
+    for (QWidget *page :
+         {buildOverviewTab(), buildSettingsTab(), buildAppModeTab(),
+          buildMacroTab(), buildKeymapTab()}) {
+        page->setObjectName(QStringLiteral("page"));
+        stack->addWidget(page);
+    }
+
+    layout->addWidget(sidebar);
+    layout->addWidget(stack, 1);
+    setCentralWidget(central);
     setWindowTitle(QStringLiteral("Unikey Center"));
+
+    connect(sidebar, &QListWidget::currentRowChanged, stack,
+            &QStackedWidget::setCurrentIndex);
+    sidebar->setCurrentRow(0);
+
+    qApp->setStyleSheet(QStringLiteral(R"(
+QMainWindow, QWidget#contentStack, QWidget#page {
+    background: #f5f7fb;
+    color: #172033;
+    font-family: "Inter", "Noto Sans", "Segoe UI", sans-serif;
+    font-size: 10pt;
+}
+QListWidget#sidebar {
+    background: #101828;
+    border: none;
+    outline: none;
+    padding: 14px 10px;
+}
+QListWidget#sidebar::item {
+    color: #cbd5e1;
+    border-radius: 10px;
+    margin: 2px 4px;
+    padding: 12px 14px;
+    font-weight: 600;
+}
+QListWidget#sidebar::item:hover { background: #1d2939; color: white; }
+QListWidget#sidebar::item:selected { background: #2563eb; color: white; }
+QWidget#page { padding: 22px; }
+QLabel { background: transparent; }
+QGroupBox {
+    background: white;
+    border: 1px solid #e4e7ec;
+    border-radius: 14px;
+    margin-top: 14px;
+    padding: 16px 14px 12px 14px;
+    font-weight: 700;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    subcontrol-position: top left;
+    left: 14px;
+    padding: 0 6px;
+    color: #344054;
+}
+QPushButton {
+    background: #eef2f6;
+    border: 1px solid #d0d5dd;
+    border-radius: 9px;
+    color: #1d2939;
+    padding: 8px 13px;
+    font-weight: 600;
+}
+QPushButton:hover { background: #e4e7ec; }
+QPushButton:pressed { background: #d0d5dd; }
+QPushButton:disabled { color: #98a2b3; background: #f2f4f7; }
+QPushButton#primaryButton {
+    background: #2563eb;
+    border-color: #2563eb;
+    color: white;
+}
+QPushButton#primaryButton:hover { background: #1d4ed8; }
+QPushButton#primaryButton:pressed { background: #1e40af; }
+QLineEdit, QComboBox, QSpinBox, QPlainTextEdit, QTableWidget {
+    background: white;
+    border: 1px solid #d0d5dd;
+    border-radius: 8px;
+    padding: 5px 8px;
+    selection-background-color: #bfdbfe;
+}
+QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QPlainTextEdit:focus,
+QTableWidget:focus { border-color: #2563eb; }
+QTableWidget { gridline-color: #eaecf0; alternate-background-color: #f9fafb; }
+QHeaderView::section {
+    background: #f2f4f7;
+    border: none;
+    border-bottom: 1px solid #d0d5dd;
+    padding: 7px;
+    font-weight: 700;
+}
+QCheckBox { spacing: 8px; padding: 3px; }
+QProgressBar {
+    background: #e4e7ec;
+    border: none;
+    border-radius: 6px;
+    height: 12px;
+    text-align: center;
+    color: transparent;
+}
+QProgressBar::chunk { background: #2563eb; border-radius: 6px; }
+QTabWidget::pane { border: none; }
+)"));
 }
 
 QWidget *MainWindow::buildOverviewTab() {
     auto *page = new QWidget(this);
     auto *layout = new QVBoxLayout(page);
-    auto *title =
-        new QLabel(QStringLiteral("<h2>Unikey Center</h2><p>Gõ tiếng Việt "
-                                  "all-in-one cho Fcitx 5 trên Fedora.</p>"),
-                   page);
+    layout->setContentsMargins(24, 24, 24, 24);
+    layout->setSpacing(14);
+
+    auto *title = new QLabel(
+        QStringLiteral("<h1 style='margin:0;color:#101828'>Unikey Center</h1>"
+                       "<p style='color:#667085'>Bộ gõ tiếng Việt all-in-one "
+                       "cho Fcitx 5 trên Fedora.</p>"),
+        page);
     title->setTextFormat(Qt::RichText);
     title->setWordWrap(true);
     layout->addWidget(title);
 
-    statusLabel_ = new QLabel(page);
+    auto *statusCard = new QGroupBox(QStringLiteral("Trạng thái"), page);
+    auto *statusLayout = new QVBoxLayout(statusCard);
+    statusLabel_ = new QLabel(statusCard);
     statusLabel_->setWordWrap(true);
-    layout->addWidget(statusLabel_);
+    statusLayout->addWidget(statusLabel_);
 
     auto *buttons = new QHBoxLayout;
     auto *switchButton =
-        new QPushButton(QStringLiteral("Chuyển sang Unikey"), page);
+        new QPushButton(QStringLiteral("Chuyển sang Unikey"), statusCard);
+    switchButton->setObjectName(QStringLiteral("primaryButton"));
     auto *restartButton =
-        new QPushButton(QStringLiteral("Khởi động lại Fcitx"), page);
-    auto *checkButton =
-        new QPushButton(QStringLiteral("Kiểm tra cập nhật"), page);
-    releaseButton_ = new QPushButton(QStringLiteral("Mở bản phát hành"), page);
-    releaseButton_->setEnabled(false);
+        new QPushButton(QStringLiteral("Khởi động lại Fcitx"), statusCard);
     buttons->addWidget(switchButton);
     buttons->addWidget(restartButton);
-    buttons->addWidget(checkButton);
-    buttons->addWidget(releaseButton_);
     buttons->addStretch();
-    layout->addLayout(buttons);
+    statusLayout->addLayout(buttons);
+    layout->addWidget(statusCard);
 
-    updateLabel_ =
-        new QLabel(QStringLiteral("Bản cập nhật được kiểm tra từ GitHub "
-                                  "Releases của vantanminh/fcitx5-unikey."),
-                   page);
+    auto *updateCard = new QGroupBox(QStringLiteral("Cập nhật"), page);
+    auto *updateLayout = new QVBoxLayout(updateCard);
+    updateLabel_ = new QLabel(
+        QStringLiteral("Đang chuẩn bị kiểm tra bản cập nhật..."), updateCard);
     updateLabel_->setWordWrap(true);
-    layout->addWidget(updateLabel_);
+    updateLayout->addWidget(updateLabel_);
+
+    updateProgress_ = new QProgressBar(updateCard);
+    updateProgress_->setRange(0, 100);
+    updateProgress_->setValue(0);
+    updateProgress_->hide();
+    updateLayout->addWidget(updateProgress_);
+
+    auto *updateButtons = new QHBoxLayout;
+    auto *checkButton =
+        new QPushButton(QStringLiteral("Kiểm tra cập nhật"), updateCard);
+    updateButton_ =
+        new QPushButton(QStringLiteral("Cập nhật ngay"), updateCard);
+    updateButton_->setObjectName(QStringLiteral("primaryButton"));
+    updateButton_->hide();
+    releaseButton_ =
+        new QPushButton(QStringLiteral("Mở bản phát hành"), updateCard);
+    releaseButton_->setEnabled(false);
+    updateButtons->addWidget(checkButton);
+    updateButtons->addWidget(updateButton_);
+    updateButtons->addWidget(releaseButton_);
+    updateButtons->addStretch();
+    updateLayout->addLayout(updateButtons);
+    layout->addWidget(updateCard);
 
     auto *note = new QLabel(
-        QStringLiteral("Gợi ý Fedora: chế độ mặc định mới commit trực tiếp để "
-                       "không còn gạch chân, giữ gợi ý địa chỉ web, không lộ "
-                       "mật khẩu trong terminal và không phá slash command."),
+        QStringLiteral("Chế độ mặc định commit trực tiếp để không còn gạch "
+                       "chân, giữ gợi ý địa chỉ web, không lộ mật khẩu trong "
+                       "terminal và không phá slash command."),
         page);
+    note->setStyleSheet(QStringLiteral("color:#667085"));
     note->setWordWrap(true);
     layout->addWidget(note);
     layout->addStretch();
@@ -293,6 +435,8 @@ QWidget *MainWindow::buildOverviewTab() {
             &MainWindow::restartFcitx);
     connect(checkButton, &QPushButton::clicked, this,
             &MainWindow::checkUpdates);
+    connect(updateButton_, &QPushButton::clicked, this,
+            &MainWindow::startUpdateDownload);
     connect(releaseButton_, &QPushButton::clicked, this,
             &MainWindow::openReleasePage);
     return page;
@@ -301,21 +445,35 @@ QWidget *MainWindow::buildOverviewTab() {
 QWidget *MainWindow::buildSettingsTab() {
     auto *page = new QWidget(this);
     auto *layout = new QVBoxLayout(page);
-    auto *form = new QFormLayout;
+    layout->setContentsMargins(24, 24, 24, 24);
+    layout->setSpacing(14);
 
-    inputMethodBox_ = new QComboBox(page);
+    auto *title = new QLabel(
+        QStringLiteral("<h1 style='margin:0;color:#101828'>Cài đặt gõ</h1>"
+                       "<p style='color:#667085'>Tùy chỉnh kiểu gõ, chế độ "
+                       "commit và hành vi tiếng Việt.</p>"),
+        page);
+    title->setTextFormat(Qt::RichText);
+    layout->addWidget(title);
+
+    auto *formCard = new QGroupBox(QStringLiteral("Tùy chọn chính"), page);
+    auto *form = new QFormLayout(formCard);
+    form->setContentsMargins(14, 10, 14, 12);
+    form->setSpacing(10);
+
+    inputMethodBox_ = new QComboBox(formCard);
     inputMethodBox_->addItems(inputMethods);
-    charsetBox_ = new QComboBox(page);
+    charsetBox_ = new QComboBox(formCard);
     charsetBox_->addItems(charsets);
-    inputModeBox_ = new QComboBox(page);
+    inputModeBox_ = new QComboBox(formCard);
     inputModeBox_->addItems(inputModes);
-    preeditStyleBox_ = new QComboBox(page);
+    preeditStyleBox_ = new QComboBox(formCard);
     preeditStyleBox_->addItems(preeditStyles);
-    directDelaySpin_ = new QSpinBox(page);
+    directDelaySpin_ = new QSpinBox(formCard);
     directDelaySpin_->setRange(0, 500);
     directDelaySpin_->setSuffix(QStringLiteral(" ms"));
-    modeSwitchKeyEdit_ = new QLineEdit(page);
-    restoreKeyEdit_ = new QLineEdit(page);
+    modeSwitchKeyEdit_ = new QLineEdit(formCard);
+    restoreKeyEdit_ = new QLineEdit(formCard);
 
     form->addRow(QStringLiteral("Kiểu gõ"), inputMethodBox_);
     form->addRow(QStringLiteral("Bảng mã"), charsetBox_);
@@ -324,34 +482,42 @@ QWidget *MainWindow::buildSettingsTab() {
     form->addRow(QStringLiteral("Độ trễ backspace"), directDelaySpin_);
     form->addRow(QStringLiteral("Phím đổi chế độ"), modeSwitchKeyEdit_);
     form->addRow(QStringLiteral("Phím khôi phục phím gốc"), restoreKeyEdit_);
-    layout->addLayout(form);
+    layout->addWidget(formCard);
 
+    auto *behaviorCard = new QGroupBox(QStringLiteral("Hành vi"), page);
+    auto *behaviorLayout = new QVBoxLayout(behaviorCard);
     smartModeCheck_ = new QCheckBox(
         QStringLiteral("Tự nhận diện ô mật khẩu, URL, email, số và terminal"),
-        page);
-    spellCheck_ = new QCheckBox(QStringLiteral("Kiểm tra chính tả"), page);
-    macroCheck_ = new QCheckBox(QStringLiteral("Bật macro"), page);
-    processWCheck_ = new QCheckBox(QStringLiteral("Xử lý W ở đầu từ"), page);
+        behaviorCard);
+    spellCheck_ =
+        new QCheckBox(QStringLiteral("Kiểm tra chính tả"), behaviorCard);
+    macroCheck_ = new QCheckBox(QStringLiteral("Bật macro"), behaviorCard);
+    processWCheck_ =
+        new QCheckBox(QStringLiteral("Xử lý W ở đầu từ"), behaviorCard);
     autoRestoreCheck_ = new QCheckBox(
-        QStringLiteral("Tự khôi phục phím với từ không hợp lệ"), page);
+        QStringLiteral("Tự khôi phục phím với từ không hợp lệ"), behaviorCard);
     modernStyleCheck_ =
-        new QCheckBox(QStringLiteral("Dùng kiểu mới oà, uý"), page);
+        new QCheckBox(QStringLiteral("Dùng kiểu mới oà, uý"), behaviorCard);
     freeMarkingCheck_ =
-        new QCheckBox(QStringLiteral("Cho phép gõ tự do"), page);
+        new QCheckBox(QStringLiteral("Cho phép gõ tự do"), behaviorCard);
     surroundingTextCheck_ = new QCheckBox(
-        QStringLiteral("Khôi phục trạng thái từ surrounding text"), page);
-    modifySurroundingCheck_ = new QCheckBox(
-        QStringLiteral("Cho phép sửa chữ đã commit (thử nghiệm)"), page);
+        QStringLiteral("Khôi phục trạng thái từ surrounding text"),
+        behaviorCard);
+    modifySurroundingCheck_ =
+        new QCheckBox(QStringLiteral("Cho phép sửa chữ đã commit (thử nghiệm)"),
+                      behaviorCard);
     for (auto *check :
          {smartModeCheck_, spellCheck_, macroCheck_, processWCheck_,
           autoRestoreCheck_, modernStyleCheck_, freeMarkingCheck_,
           surroundingTextCheck_, modifySurroundingCheck_}) {
-        layout->addWidget(check);
+        behaviorLayout->addWidget(check);
     }
+    layout->addWidget(behaviorCard);
 
     auto *buttons = new QHBoxLayout;
     auto *saveButton =
         new QPushButton(QStringLiteral("Lưu và khởi động lại Fcitx"), page);
+    saveButton->setObjectName(QStringLiteral("primaryButton"));
     auto *reloadButton = new QPushButton(QStringLiteral("Tải lại"), page);
     buttons->addStretch();
     buttons->addWidget(reloadButton);
@@ -370,6 +536,13 @@ QWidget *MainWindow::buildSettingsTab() {
 QWidget *MainWindow::buildAppModeTab() {
     auto *page = new QWidget(this);
     auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(24, 24, 24, 24);
+    layout->setSpacing(12);
+    layout->addWidget(new QLabel(
+        QStringLiteral("<h1 style='margin:0;color:#101828'>Ứng dụng</h1>"
+                       "<p style='color:#667085'>Ghi đè chế độ gõ cho từng "
+                       "ứng dụng.</p>"),
+        page));
     auto *label = new QLabel(QStringLiteral("Quy tắc app=mode. Tên app được so "
                                             "khớp không phân biệt hoa thường."),
                              page);
@@ -380,12 +553,14 @@ QWidget *MainWindow::buildAppModeTab() {
     appModeTable_->setHorizontalHeaderLabels(
         {QStringLiteral("Ứng dụng"), QStringLiteral("Chế độ")});
     appModeTable_->horizontalHeader()->setStretchLastSection(true);
+    appModeTable_->setAlternatingRowColors(true);
     layout->addWidget(appModeTable_);
 
     auto *buttons = new QHBoxLayout;
     auto *addButton = new QPushButton(QStringLiteral("Thêm"), page);
     auto *removeButton = new QPushButton(QStringLiteral("Xóa"), page);
     auto *saveButton = new QPushButton(QStringLiteral("Lưu cấu hình"), page);
+    saveButton->setObjectName(QStringLiteral("primaryButton"));
     buttons->addWidget(addButton);
     buttons->addWidget(removeButton);
     buttons->addStretch();
@@ -412,10 +587,18 @@ QWidget *MainWindow::buildAppModeTab() {
 QWidget *MainWindow::buildMacroTab() {
     auto *page = new QWidget(this);
     auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(24, 24, 24, 24);
+    layout->setSpacing(12);
+    layout->addWidget(new QLabel(
+        QStringLiteral("<h1 style='margin:0;color:#101828'>Macro</h1>"
+                       "<p style='color:#667085'>Tạo và quản lý cụm từ thay "
+                       "thế nhanh.</p>"),
+        page));
     macroTable_ = new QTableWidget(0, 2, page);
     macroTable_->setHorizontalHeaderLabels(
         {QStringLiteral("Macro"), QStringLiteral("Thay bằng")});
     macroTable_->horizontalHeader()->setStretchLastSection(true);
+    macroTable_->setAlternatingRowColors(true);
     layout->addWidget(macroTable_);
 
     auto *buttons = new QHBoxLayout;
@@ -424,6 +607,7 @@ QWidget *MainWindow::buildMacroTab() {
     auto *importButton = new QPushButton(QStringLiteral("Nhập..."), page);
     auto *exportButton = new QPushButton(QStringLiteral("Xuất..."), page);
     auto *saveButton = new QPushButton(QStringLiteral("Lưu macro"), page);
+    saveButton->setObjectName(QStringLiteral("primaryButton"));
     buttons->addWidget(addButton);
     buttons->addWidget(removeButton);
     buttons->addWidget(importButton);
@@ -479,6 +663,13 @@ QWidget *MainWindow::buildMacroTab() {
 QWidget *MainWindow::buildKeymapTab() {
     auto *page = new QWidget(this);
     auto *layout = new QVBoxLayout(page);
+    layout->setContentsMargins(24, 24, 24, 24);
+    layout->setSpacing(12);
+    layout->addWidget(new QLabel(
+        QStringLiteral("<h1 style='margin:0;color:#101828'>Keymap</h1>"
+                       "<p style='color:#667085'>Tùy chỉnh phím tắt xử lý "
+                       "tiếng Việt.</p>"),
+        page));
     auto *label =
         new QLabel(QStringLiteral("Mỗi dòng có dạng phím=lệnh, ví dụ s=Tone1. "
                                   "Xem tài liệu keymap của Unikey."),
@@ -491,6 +682,7 @@ QWidget *MainWindow::buildKeymapTab() {
     auto *buttons = new QHBoxLayout;
     auto *reloadButton = new QPushButton(QStringLiteral("Tải lại"), page);
     auto *saveButton = new QPushButton(QStringLiteral("Lưu keymap"), page);
+    saveButton->setObjectName(QStringLiteral("primaryButton"));
     buttons->addStretch();
     buttons->addWidget(reloadButton);
     buttons->addWidget(saveButton);
@@ -869,8 +1061,29 @@ void MainWindow::restartFcitx() {
     refreshStatus();
 }
 
+QString MainWindow::osReleaseValue(const QString &key) const {
+    QFile file(QStringLiteral("/etc/os-release"));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Text)) {
+        return {};
+    }
+    while (!file.atEnd()) {
+        const QString line = QString::fromUtf8(file.readLine()).trimmed();
+        if (!line.startsWith(key + QLatin1Char('='))) {
+            continue;
+        }
+        QString value = line.mid(key.size() + 1).trimmed();
+        if (value.startsWith(QLatin1Char('"')) &&
+            value.endsWith(QLatin1Char('"')) && value.size() >= 2) {
+            value = value.mid(1, value.size() - 2);
+        }
+        return value;
+    }
+    return {};
+}
+
 void MainWindow::checkUpdates() {
     updateLabel_->setText(QStringLiteral("Đang kiểm tra cập nhật..."));
+    updateButton_->hide();
     QNetworkRequest request(
         QUrl(QStringLiteral("https://api.github.com/repos/vantanminh/"
                             "fcitx5-unikey/releases/latest")));
@@ -887,21 +1100,73 @@ void MainWindow::checkUpdates() {
             return;
         }
         const auto document = QJsonDocument::fromJson(reply->readAll());
+        const auto release = document.object();
         const QString tag =
-            document.object().value(QStringLiteral("tag_name")).toString();
-        latestReleaseUrl_ = document.object()
-                                .value(QStringLiteral("html_url"))
+            release.value(QStringLiteral("tag_name")).toString();
+        latestReleaseUrl_ = release.value(QStringLiteral("html_url"))
                                 .toString(latestReleaseUrl_);
+        updateAssetUrl_.clear();
+        updateAssetName_.clear();
+        updateAssetDigest_.clear();
+        updateAssetSize_ = 0;
+
+        const QString fedoraVersion =
+            osReleaseValue(QStringLiteral("VERSION_ID"));
+        const QString arch = QSysInfo::currentCpuArchitecture();
+        const QString preferredSuffix = QStringLiteral(".fc") + fedoraVersion +
+                                        QStringLiteral(".") + arch +
+                                        QStringLiteral(".rpm");
+        QJsonObject selectedAsset;
+        QJsonObject fallbackAsset;
+        const auto assets = release.value(QStringLiteral("assets")).toArray();
+        for (const auto &assetValue : assets) {
+            const auto asset = assetValue.toObject();
+            const QString name = asset.value(QStringLiteral("name")).toString();
+            if (!name.endsWith(QStringLiteral(".rpm"))) {
+                continue;
+            }
+            if (name.endsWith(preferredSuffix)) {
+                selectedAsset = asset;
+                break;
+            }
+            if (fallbackAsset.isEmpty() && name.contains(arch)) {
+                fallbackAsset = asset;
+            }
+        }
+        if (selectedAsset.isEmpty()) {
+            selectedAsset = fallbackAsset;
+        }
+        if (!selectedAsset.isEmpty()) {
+            updateAssetUrl_ =
+                selectedAsset.value(QStringLiteral("browser_download_url"))
+                    .toString();
+            updateAssetName_ =
+                selectedAsset.value(QStringLiteral("name")).toString();
+            updateAssetDigest_ =
+                selectedAsset.value(QStringLiteral("digest")).toString();
+            updateAssetSize_ = static_cast<qint64>(
+                selectedAsset.value(QStringLiteral("size")).toDouble());
+        }
+
         const QString normalized =
             tag.startsWith(QLatin1Char('v')) ? tag.mid(1) : tag;
         const auto latest = QVersionNumber::fromString(normalized);
         const auto current = QVersionNumber::fromString(
             QString::fromUtf8(UNIKEY_CENTER_VERSION));
         if (!latest.isNull() && QVersionNumber::compare(latest, current) > 0) {
-            updateLabel_->setText(
-                QStringLiteral(
-                    "Có bản mới %1. Mở bản phát hành để tải RPM Fedora.")
-                    .arg(tag));
+            if (!updateAssetUrl_.isEmpty()) {
+                updateLabel_->setText(
+                    QStringLiteral("Có bản mới %1. Có thể tải và cài trực tiếp "
+                                   "RPM Fedora phù hợp với máy này.")
+                        .arg(tag));
+                updateButton_->show();
+                updateButton_->setEnabled(true);
+            } else {
+                updateLabel_->setText(
+                    QStringLiteral("Có bản mới %1, nhưng không tìm thấy RPM "
+                                   "phù hợp. Mở bản phát hành để tải thủ công.")
+                        .arg(tag));
+            }
         } else {
             updateLabel_->setText(
                 QStringLiteral("Bạn đang dùng bản mới nhất (%1).")
@@ -909,6 +1174,147 @@ void MainWindow::checkUpdates() {
         }
         releaseButton_->setEnabled(true);
     });
+}
+
+void MainWindow::startUpdateDownload() {
+    if (updateAssetUrl_.isEmpty() || updateAssetName_.isEmpty() ||
+        downloadReply_) {
+        return;
+    }
+    updateButton_->setEnabled(false);
+    updateProgress_->setValue(0);
+    updateProgress_->show();
+    updateLabel_->setText(
+        QStringLiteral("Đang tải %1...").arg(updateAssetName_));
+
+    QNetworkRequest request{QUrl(updateAssetUrl_)};
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("unikey-center/") +
+                          QString::fromUtf8(UNIKEY_CENTER_VERSION));
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
+                         QNetworkRequest::NoLessSafeRedirectPolicy);
+    downloadReply_ = network_.get(request);
+    connect(downloadReply_, &QNetworkReply::downloadProgress, this,
+            [this](qint64 received, qint64 total) {
+                if (total > 0) {
+                    updateProgress_->setValue(
+                        static_cast<int>((received * 100) / total));
+                }
+            });
+    connect(downloadReply_, &QNetworkReply::finished, this, [this]() {
+        auto *reply = downloadReply_;
+        downloadReply_ = nullptr;
+        reply->deleteLater();
+        if (reply->error() != QNetworkReply::NoError) {
+            updateProgress_->hide();
+            updateButton_->setEnabled(true);
+            updateLabel_->setText(
+                QStringLiteral("Không tải được bản cập nhật: ") +
+                reply->errorString());
+            return;
+        }
+
+        const QByteArray data = reply->readAll();
+        if (updateAssetSize_ > 0 && data.size() != updateAssetSize_) {
+            updateProgress_->hide();
+            updateButton_->setEnabled(true);
+            updateLabel_->setText(
+                QStringLiteral("Tệp tải về không đủ kích thước, hãy thử lại."));
+            return;
+        }
+        if (updateAssetDigest_.startsWith(QStringLiteral("sha256:"))) {
+            const QString expected = updateAssetDigest_.mid(7).toLower();
+            const QString actual =
+                QCryptographicHash::hash(data, QCryptographicHash::Sha256)
+                    .toHex()
+                    .toLower();
+            if (actual != expected) {
+                updateProgress_->hide();
+                updateButton_->setEnabled(true);
+                updateLabel_->setText(QStringLiteral(
+                    "Checksum của RPM không khớp, đã hủy cập nhật."));
+                return;
+            }
+        }
+
+        const QString dirPath =
+            QStandardPaths::writableLocation(QStandardPaths::CacheLocation) +
+            QStringLiteral("/updates");
+        QDir().mkpath(dirPath);
+        const QString path = dirPath + QLatin1Char('/') + updateAssetName_;
+        QFile file(path);
+        if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate) ||
+            file.write(data) != data.size()) {
+            updateProgress_->hide();
+            updateButton_->setEnabled(true);
+            updateLabel_->setText(
+                QStringLiteral("Không lưu được RPM đã tải về."));
+            return;
+        }
+        updateProgress_->setValue(100);
+        installUpdate(path);
+    });
+}
+
+void MainWindow::installUpdate(const QString &path) {
+    const QString pkexec =
+        QStandardPaths::findExecutable(QStringLiteral("pkexec"));
+    if (pkexec.isEmpty()) {
+        updateButton_->setEnabled(true);
+        updateLabel_->setText(
+            QStringLiteral("Không tìm thấy pkexec để xin quyền cài đặt. Mở bản "
+                           "phát hành và cài RPM thủ công."));
+        return;
+    }
+
+    updateLabel_->setText(
+        QStringLiteral("Đang cài bản cập nhật. Hãy xác nhận mật khẩu quản trị "
+                       "nếu được hỏi..."));
+    installProcess_ = new QProcess(this);
+    connect(installProcess_, &QProcess::errorOccurred, this,
+            [this](QProcess::ProcessError) {
+                if (!installProcess_) {
+                    return;
+                }
+                installProcess_->deleteLater();
+                installProcess_ = nullptr;
+                updateProgress_->hide();
+                updateButton_->setEnabled(true);
+                updateLabel_->setText(
+                    QStringLiteral("Không chạy được trình cài đặt cập nhật."));
+            });
+    connect(installProcess_,
+            qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [this](int exitCode, QProcess::ExitStatus) {
+                if (!installProcess_) {
+                    return;
+                }
+                const QString output =
+                    QString::fromUtf8(installProcess_->readAllStandardOutput() +
+                                      installProcess_->readAllStandardError());
+                installProcess_->deleteLater();
+                installProcess_ = nullptr;
+                updateProgress_->hide();
+                if (exitCode != 0) {
+                    updateButton_->setEnabled(true);
+                    updateLabel_->setText(
+                        QStringLiteral("Cài cập nhật không thành công. ") +
+                        output.left(300));
+                    return;
+                }
+                updateLabel_->setText(
+                    QStringLiteral("Đã cài bản cập nhật. Fcitx sẽ được khởi "
+                                   "động lại; hãy đóng và mở lại Unikey Center "
+                                   "để dùng giao diện mới."));
+                restartFcitx();
+                QMessageBox::information(
+                    this, QStringLiteral("Unikey Center"),
+                    QStringLiteral("Cập nhật thành công. Hãy đóng và mở lại "
+                                   "Unikey Center."));
+            });
+    installProcess_->start(pkexec, QStringList{QStringLiteral("dnf"),
+                                               QStringLiteral("install"),
+                                               QStringLiteral("-y"), path});
 }
 
 void MainWindow::openReleasePage() {
