@@ -6,6 +6,12 @@ on:
   pull_request:
     branches:
       - master
+
+permissions:
+  actions: read
+  contents: read
+  security-events: write
+
 jobs:
   clang-format:
     name: Check clang-format
