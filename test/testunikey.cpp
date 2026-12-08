@@ -2100,8 +2100,9 @@ void testDirectCommit(Instance *instance) {
     });
 }
 
-void testDirectCommitCorrectionDelay(Instance *instance) {
-    instance->eventDispatcher().schedule([instance]() {
+void testDirectCommitCorrectionDelay(
+    Instance *instance, std::unique_ptr<EventSourceTime> &exitTimer) {
+    instance->eventDispatcher().schedule([instance, &exitTimer]() {
         auto *unikey = instance->addonManager().addon("unikey", true);
         FCITX_ASSERT(unikey);
         auto *testfrontend = instance->addonManager().addon("testfrontend");
@@ -2128,7 +2129,7 @@ void testDirectCommitCorrectionDelay(Instance *instance) {
         }
 
         // Let the two delayed correction phases finish before exiting.
-        instance->eventLoop().addTimeEvent(
+        exitTimer = instance->eventLoop().addTimeEvent(
             CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + 150000, 0,
             [instance](EventSourceTime *, uint64_t) {
                 instance->eventDispatcher().detach();
@@ -2243,11 +2244,12 @@ int main() {
     Instance instance(FCITX_ARRAY_SIZE(argv), argv);
     instance.addonManager().registerDefaultLoader(nullptr);
     setup(&instance);
+    std::unique_ptr<EventSourceTime> exitTimer;
     testBasic(&instance);
     testType(&instance);
     testDirectCommit(&instance);
     testInvalidConsonant(&instance);
-    testDirectCommitCorrectionDelay(&instance);
+    testDirectCommitCorrectionDelay(&instance, exitTimer);
     instance.exec();
 
     return 0;

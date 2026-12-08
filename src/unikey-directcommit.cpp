@@ -222,7 +222,8 @@ bool DirectCommit::canUseSurroundingDelete() const {
         return false;
     }
     const auto cursorBytes = utf8::ncharByteLength(text.begin(), cursor);
-    if (cursorBytes < pendingDeleteText_.size()) {
+    if (cursorBytes < 0 ||
+        static_cast<size_t>(cursorBytes) < pendingDeleteText_.size()) {
         return false;
     }
     return text.compare(cursorBytes - pendingDeleteText_.size(),
