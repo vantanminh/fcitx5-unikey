@@ -321,9 +321,8 @@ void DirectCommit::armTimer(uint64_t usec) {
     if (timer_) {
         timer_->setTime(when);
         timer_->setOneShot();
-        // One-shot timers are disabled before their callback runs, so reusing
-        // the timer for the next correction phase must enable it again.
-        timer_->setEnabled(true);
+        // One-shot timers are disabled before their callback runs. Setting
+        // one-shot again also re-enables the timer on both event backends.
         return;
     }
     timer_ = engine_->instance()->eventLoop().addTimeEvent(
