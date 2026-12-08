@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Unikey Center
+Name[vi]=Trung tâm Unikey
+Comment=Configure Vietnamese input for Fcitx 5
+Comment[vi]=Cấu hình gõ tiếng Việt cho Fcitx 5
+Exec=unikey-center
+Icon=fcitx-unikey
+Categories=Settings;
+Keywords=unikey;vietnamese;fcitx;telex;vni;
+StartupNotify=true
