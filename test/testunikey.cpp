@@ -1789,6 +1789,7 @@ void testBasic(Instance *instance) {
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("Control+space"),
                                                     false);
         RawConfig config;
+        config.setValueByPath("InputMode", "Pre-edit");
         config.setValueByPath("SpellCheck", "False");
         unikey->setConfig(config);
         testfrontend->call<ITestFrontend::keyEvent>(uuid, Key("a"), false);
@@ -1985,6 +1986,7 @@ void testType(Instance *instance) {
         // Exercise UkEngine::pass() beyond MAX_UK_ENGINE (128) with
         // Macro=False.
         RawConfig config;
+        config.setValueByPath("InputMode", "Pre-edit");
         config.setValueByPath("InputMethod", "Telex");
         config.setValueByPath("OutputCharset", "XUTF8");
         config.setValueByPath("SpellCheck", "True");
@@ -2055,6 +2057,48 @@ void testType(Instance *instance) {
     });
 }
 
+void testDirectCommit(Instance *instance) {
+    instance->eventDispatcher().schedule([instance]() {
+        auto *unikey = instance->addonManager().addon("unikey", true);
+        FCITX_ASSERT(unikey);
+        auto *testfrontend = instance->addonManager().addon("testfrontend");
+        auto uuid =
+            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto *ic = instance->inputContextManager().findByUUID(uuid);
+        ic->focusIn();
+        instance->setCurrentInputMethod(ic, "unikey", false);
+
+        RawConfig config;
+        config.setValueByPath("InputMode", "Forward as commit");
+        config.setValueByPath("InputMethod", "Telex");
+        config.setValueByPath("OutputCharset", "XUTF8");
+        config.setValueByPath("Macro", "True");
+        unikey->setConfig(config);
+
+        // Every key is committed immediately. The second "a" replaces the
+        // committed "a" with a control-H followed by "â" instead of using
+        // preedit.
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("a");
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("\bâ");
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(" ");
+        for (const char *key : {"a", "a", "space"}) {
+            testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(key), false);
+        }
+
+        // With Macro=False the consonant fast path must still go through the
+        // direct-commit differ; otherwise the already typed "b" is committed a
+        // second time as part of "ba".
+        config.setValueByPath("Macro", "False");
+        unikey->setConfig(config);
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("b");
+        testfrontend->call<ITestFrontend::pushCommitExpectation>("a");
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(" ");
+        for (const char *key : {"b", "a", "space"}) {
+            testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(key), false);
+        }
+    });
+}
+
 void testInvalidConsonant(Instance *instance) {
     instance->eventDispatcher().schedule([instance]() {
         auto *unikey = instance->addonManager().addon("unikey", true);
@@ -2080,6 +2124,7 @@ void testInvalidConsonant(Instance *instance) {
         // Test with default config (Telex, SpellCheck=True,
         // AutoNonVnRestore=True, Macro=True).
         RawConfig config;
+        config.setValueByPath("InputMode", "Pre-edit");
         config.setValueByPath("InputMethod", "Telex");
         config.setValueByPath("OutputCharset", "XUTF8");
         config.setValueByPath("SpellCheck", "True");
@@ -2161,6 +2206,7 @@ int main() {
     setup(&instance);
     testBasic(&instance);
     testType(&instance);
+    testDirectCommit(&instance);
     testInvalidConsonant(&instance);
     instance.eventDispatcher().schedule([&instance]() {
         instance.eventDispatcher().detach();

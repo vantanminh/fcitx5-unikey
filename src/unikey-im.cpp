@@ -10,6 +10,7 @@
 #include "inputproc.h"
 #include "keycons.h"
 #include "unikey-config.h"
+#include "unikey-directcommit.h"
 #include "unikeyinputcontext.h"
 #include "usrkeymap.h"
 #include "vnconv.h"
@@ -132,7 +133,8 @@ int latinToUtf(unsigned char *dst, const unsigned char *src, int inSize,
 class UnikeyState final : public InputContextProperty {
 public:
     UnikeyState(UnikeyEngine *engine, InputContext *ic)
-        : engine_(engine), uic_(engine->im()), ic_(ic) {}
+        : engine_(engine), uic_(engine->im()), ic_(ic),
+          direct_(engine, ic, [this](KeyEvent &event) { keyEvent(event); }) {}
 
     void keyEvent(KeyEvent &keyEvent) {
         // Ignore all key release.
@@ -167,6 +169,22 @@ public:
     void commit();
     void syncState(KeySym sym = FcitxKey_None);
     void updatePreedit();
+    // Undo the Vietnamese conversion of the current word, e.g. "việt" back
+    // to "vieejt", and finish the word. Returns false if nothing changed.
+    bool restoreKeys();
+    // Protect password entry after sudo/su/doas in terminals. Returning true
+    // means the key must not be filtered by the input method.
+    bool terminalProtectionKey(KeyEvent &keyEvent);
+    // Let terminal slash commands reach the application unchanged. Returning
+    // true means the key must not be filtered by the input method.
+    bool terminalCommandKey(KeyEvent &keyEvent);
+    void resetTerminalTracking() {
+        terminalCommand_ = false;
+        terminalCommandLength_ = 0;
+        terminalSecureEntry_ = false;
+        terminalLine_.clear();
+    }
+    DirectCommit &direct() { return direct_; }
 
     void eraseChars(int num_chars) {
         int i;
@@ -189,6 +207,9 @@ public:
     void reset() {
         uic_.resetBuf();
         preeditStr_.clear();
+        direct_.reset();
+        terminalCommand_ = false;
+        terminalCommandLength_ = 0;
         updatePreedit();
         lastShiftPressed_ = FcitxKey_None;
     }
@@ -204,7 +225,7 @@ public:
         // sense.
         // conflict with the rebuildPreedit feature
         if (!*engine_->config().surroundingText ||
-            *engine_->config().modifySurroundingText ||
+            *engine_->config().modifySurroundingText || direct_.enabled() ||
             *engine_->config().oc != UkConv::XUTF8) {
             return;
         }
@@ -280,7 +301,7 @@ public:
 
     // After rebuild preedit, make sure nothing else calls commit
     void rebuildPreedit() {
-        if (!*engine_->config().modifySurroundingText ||
+        if (!*engine_->config().modifySurroundingText || direct_.enabled() ||
             *engine_->config().oc != UkConv::XUTF8) {
             return;
         }
@@ -349,9 +370,14 @@ private:
     UnikeyEngine *engine_;
     UnikeyInputContext uic_;
     InputContext *ic_;
+    DirectCommit direct_;
     bool lastKeyWithShift_ = false;
     std::string preeditStr_;
     bool autoCommit_ = false;
+    bool terminalCommand_ = false;
+    int terminalCommandLength_ = 0;
+    bool terminalSecureEntry_ = false;
+    std::string terminalLine_;
     KeySym lastShiftPressed_ = FcitxKey_None;
 };
 
@@ -448,6 +474,8 @@ UnikeyEngine::UnikeyEngine(Instance *instance)
             state->mayRebuildStateFromSurroundingText_ = true;
         }));
 
+    initInputModeAction();
+
     reloadConfig();
 }
 
@@ -460,6 +488,7 @@ void UnikeyEngine::activate(const InputMethodEntry & /*entry*/,
     statusArea.addAction(StatusGroup::InputMethod, charsetAction_.get());
     statusArea.addAction(StatusGroup::InputMethod, spellCheckAction_.get());
     statusArea.addAction(StatusGroup::InputMethod, macroAction_.get());
+    statusArea.addAction(StatusGroup::InputMethod, inputModeAction_.get());
 
     auto *ic = event.inputContext();
     updateUI(ic);
@@ -482,8 +511,129 @@ void UnikeyEngine::keyEvent(const InputMethodEntry & /*entry*/,
                             KeyEvent &keyEvent) {
     auto *ic = keyEvent.inputContext();
     auto *state = ic->propertyFor(&factory_);
+    if (state->direct().preKeyEvent(keyEvent, [state] { state->commit(); })) {
+        return;
+    }
+    if (!keyEvent.isRelease() &&
+        keyEvent.key().checkKeyList(*config_.restoreKey) &&
+        state->restoreKeys()) {
+        keyEvent.filterAndAccept();
+        return;
+    }
+    if (state->terminalProtectionKey(keyEvent) ||
+        state->terminalCommandKey(keyEvent)) {
+        return;
+    }
     state->rebuildFromSurroundingText();
-    state->keyEvent(keyEvent);
+    state->direct().keyEvent(keyEvent);
+}
+
+void UnikeyEngine::commitCurrent(InputContext *ic) {
+    ic->propertyFor(&factory_)->commit();
+}
+
+bool UnikeyState::terminalProtectionKey(KeyEvent &keyEvent) {
+    if (!*engine_->config().smartInputMode || !direct_.terminalContext()) {
+        return false;
+    }
+
+    const auto sym = keyEvent.rawKey().sym();
+    if (terminalSecureEntry_) {
+        if (!keyEvent.isRelease() &&
+            (sym == FcitxKey_Return || sym == FcitxKey_KP_Enter ||
+             sym == FcitxKey_Escape ||
+             (keyEvent.rawKey().states().test(KeyState::Ctrl) &&
+              (sym == FcitxKey_c || sym == FcitxKey_C)))) {
+            terminalSecureEntry_ = false;
+            terminalLine_.clear();
+        }
+        // sudo, su and doas hide terminal echo themselves. Passing every key
+        // through keeps both the hidden display and the original password.
+        return true;
+    }
+
+    if (keyEvent.isRelease()) {
+        return false;
+    }
+    if (sym >= FcitxKey_space && sym <= FcitxKey_asciitilde &&
+        !keyEvent.rawKey().states().testAny(
+            KeyStates{KeyState::Ctrl, KeyState::Alt, KeyState::Super})) {
+        if (terminalLine_.size() < 512) {
+            terminalLine_.push_back(static_cast<char>(sym));
+        }
+        return false;
+    }
+    if (sym == FcitxKey_BackSpace) {
+        if (!terminalLine_.empty()) {
+            terminalLine_.pop_back();
+        }
+        return false;
+    }
+    if (sym != FcitxKey_Return && sym != FcitxKey_KP_Enter) {
+        if (keyEvent.rawKey().states().test(KeyState::Ctrl)) {
+            terminalLine_.clear();
+        }
+        return false;
+    }
+
+    const auto begin = terminalLine_.find_first_not_of(" \t");
+    const auto end = terminalLine_.find_first_of(" \t", begin);
+    const auto command =
+        begin == std::string::npos
+            ? std::string()
+            : terminalLine_.substr(begin, end == std::string::npos
+                                              ? std::string::npos
+                                              : end - begin);
+    terminalLine_.clear();
+    if (command == "sudo" || command == "su" || command == "doas") {
+        terminalSecureEntry_ = true;
+        // Finish the command word without letting this Enter reach the normal
+        // key path. reset() intentionally keeps terminalSecureEntry_ set.
+        commit();
+        return true;
+    }
+    return false;
+}
+
+bool UnikeyState::terminalCommandKey(KeyEvent &keyEvent) {
+    if (!*engine_->config().smartInputMode || !direct_.terminalContext()) {
+        return false;
+    }
+
+    const auto sym = keyEvent.rawKey().sym();
+    if (!terminalCommand_) {
+        if (keyEvent.isRelease() || sym != FcitxKey_slash ||
+            keyEvent.rawKey().states().testAny(
+                KeyStates{KeyState::Ctrl, KeyState::Alt, KeyState::Super}) ||
+            !preeditStr_.empty() || !uic_.isAtWordBeginning()) {
+            return false;
+        }
+        terminalCommand_ = true;
+        terminalCommandLength_ = 1;
+        return true;
+    }
+
+    if (keyEvent.isRelease()) {
+        return true;
+    }
+    if (sym == FcitxKey_BackSpace) {
+        if (--terminalCommandLength_ <= 0) {
+            terminalCommand_ = false;
+        }
+        return true;
+    }
+    if (sym == FcitxKey_Return || sym == FcitxKey_KP_Enter ||
+        sym == FcitxKey_Escape || sym == FcitxKey_space ||
+        sym == FcitxKey_Tab ||
+        keyEvent.rawKey().states().testAny(
+            KeyStates{KeyState::Ctrl, KeyState::Alt, KeyState::Super})) {
+        terminalCommand_ = false;
+        return true;
+    }
+    if (sym >= FcitxKey_space && sym <= FcitxKey_asciitilde) {
+        ++terminalCommandLength_;
+    }
+    return true;
 }
 
 void UnikeyState::preedit(KeyEvent &keyEvent) {
@@ -557,6 +707,9 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
 
             autoCommit_ = false;
         }
+        if (uic_.bufChars() == 0 && direct_.passBackspace(preeditStr_)) {
+            return;
+        }
         updatePreedit();
 
         keyEvent.filterAndAccept();
@@ -576,7 +729,7 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
         // auto commit word that never need to change later in preedit string
         // (like consonant - phu am) if macro enabled, then not auto commit.
         // Because macro may change any word
-        if (!*engine_->config().macro &&
+        if (!direct_.enabled() && !*engine_->config().macro &&
             (uic_.isAtWordBeginning() || autoCommit_) &&
             // conflict with the rebuildPreedit feature
             !*engine_->config().modifySurroundingText) {
@@ -593,7 +746,7 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
             uic_.isAtWordBeginning() &&
             (sym == FcitxKey_w || sym == FcitxKey_W)) {
             uic_.putChar(sym);
-            if (!*engine_->config().macro) {
+            if (!direct_.enabled() && !*engine_->config().macro) {
                 return;
             }
             preeditStr_.append(sym == FcitxKey_w ? "w" : "W");
@@ -638,6 +791,8 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
 void UnikeyEngine::reset(const InputMethodEntry & /*entry*/,
                          InputContextEvent &event) {
     auto *state = event.inputContext()->propertyFor(&factory_);
+    state->direct().cancelPending();
+    state->resetTerminalTracking();
     state->reset();
     if (event.type() == EventType::InputContextReset) {
         if (event.inputContext()->capabilityFlags().test(
@@ -662,6 +817,7 @@ void UnikeyEngine::populateConfig() {
 
 void UnikeyEngine::reloadConfig() {
     readAsIni(config_, "conf/unikey.conf");
+    migrateInputModeConfig();
     reloadKeymap();
     populateConfig();
     reloadMacroTable();
@@ -725,6 +881,7 @@ void UnikeyEngine::updateUI(InputContext *ic) {
     updateCharsetAction(ic);
     updateMacroAction(ic);
     updateSpellAction(ic);
+    updateInputModeAction(ic);
 }
 
 void UnikeyState::handleIgnoredKey() {
@@ -734,7 +891,9 @@ void UnikeyState::handleIgnoredKey() {
 }
 
 void UnikeyState::commit() {
-    if (!preeditStr_.empty()) {
+    if (direct_.enabled()) {
+        direct_.commit(preeditStr_);
+    } else if (!preeditStr_.empty()) {
         ic_->commitString(preeditStr_);
     }
     reset();
@@ -769,7 +928,24 @@ void UnikeyState::syncState(KeySym sym) {
     // end process result of ukengine
 }
 
+bool UnikeyState::restoreKeys() {
+    if (preeditStr_.empty()) {
+        return false;
+    }
+    uic_.restoreKeyStrokes();
+    if (uic_.backspaces() == 0 && uic_.bufChars() == 0) {
+        return false;
+    }
+    syncState();
+    commit();
+    return true;
+}
+
 void UnikeyState::updatePreedit() {
+    if (direct_.enabled()) {
+        direct_.update(preeditStr_);
+        return;
+    }
     auto &inputPanel = ic_->inputPanel();
 
     inputPanel.reset();

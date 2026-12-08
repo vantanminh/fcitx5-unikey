@@ -1,9 +1,32 @@
-Unikey (Vietnamese Input Method) engine support for Fcitx
+Unikey (Vietnamese Input Method) engine support for Fcitx 5
 
-Released under mixed GPLv2+
+Released under mixed GPLv2+ and LGPLv2+.
 
-Install:
+Fedora all-in-one package
+-------------------------
+Download the current fcitx5-unikey RPM from GitHub Releases:
+
+https://github.com/vantanminh/fcitx5-unikey/releases
+
+Install it on Fedora and restart Fcitx:
+
+$ sudo dnf install ./fcitx5-unikey-*.rpm
+$ systemctl --user restart fcitx5
+
+The RPM contains the Fcitx input-method engine and Unikey Center, a desktop
+application for changing the input method, input mode, per-application rules,
+macros, keymap and checking GitHub Releases for updates. Opening Unikey Center
+once adds Unikey to the user's Fcitx profile and switches to it automatically.
+
+Manual build:
+
 $ mkdir build && cd build
 $ cmake -DCMAKE_INSTALL_PREFIX=[prefix to fcitx5] ..
 $ make
 # make install
+
+Fedora RPM build:
+
+$ cmake -B build -GNinja -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX=/usr
+$ cmake --build build
+$ (cd build && cpack -G RPM)

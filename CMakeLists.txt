@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.6)
 
-project(fcitx5-unikey VERSION 5.1.13)
+project(fcitx5-unikey VERSION 5.2.0)
 
 set(REQUIRED_FCITX_VERSION 5.1.13)
 find_package(ECM 1.0.0 REQUIRED)
@@ -29,10 +29,13 @@ fcitx5_add_i18n_definition()
 
 if (ENABLE_QT)
   set(QT_MAJOR_VERSION 6)
-  find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets)
-  find_package(Fcitx5Qt${QT_MAJOR_VERSION}WidgetsAddons 5.0.12 REQUIRED)
-  add_subdirectory(macro-editor)
-  add_subdirectory(keymap-editor)
+  find_package(Qt6 REQUIRED COMPONENTS Core Gui Widgets Network)
+  find_package(Fcitx5Qt${QT_MAJOR_VERSION}WidgetsAddons 5.0.12 QUIET)
+  if (Fcitx5Qt${QT_MAJOR_VERSION}WidgetsAddons_FOUND)
+    add_subdirectory(macro-editor)
+    add_subdirectory(keymap-editor)
+  endif()
+  add_subdirectory(unikey-center)
 endif (ENABLE_QT)
 
 add_subdirectory(po)
@@ -59,4 +62,17 @@ fcitx5_translate_desktop_file(org.fcitx.Fcitx5.Addon.Unikey.metainfo.xml.in
 install(FILES "${CMAKE_CURRENT_BINARY_DIR}/org.fcitx.Fcitx5.Addon.Unikey.metainfo.xml" DESTINATION ${CMAKE_INSTALL_DATADIR}/metainfo)
 
 feature_summary(WHAT ALL FATAL_ON_MISSING_REQUIRED_PACKAGES)
+
+set(CPACK_PACKAGE_NAME fcitx5-unikey)
+set(CPACK_PACKAGE_VENDOR "vantanminh")
+set(CPACK_PACKAGE_CONTACT "vantanminh.work@gmail.com")
+set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "Vietnamese input method and Unikey Center for Fcitx 5")
+set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+set(CPACK_RPM_PACKAGE_RELEASE 1)
+set(CPACK_RPM_PACKAGE_LICENSE "GPLv2+ and LGPLv2+")
+set(CPACK_RPM_PACKAGE_GROUP "System Environment/Libraries")
+set(CPACK_RPM_PACKAGE_REQUIRES "fcitx5 >= ${REQUIRED_FCITX_VERSION}, qt6-qtbase, libxcb")
+set(CPACK_RPM_FILE_NAME RPM-DEFAULT)
+set(CPACK_GENERATOR RPM)
+include(CPack)
 

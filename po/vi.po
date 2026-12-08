@@ -477,3 +477,63 @@ msgstr "&Thêm"
 #: src/unikey-addon.conf.in.in:2
 msgid "Unikey Wrapper For Fcitx"
 msgstr "Bộ gõ Unikey dành cho Fcitx"
+
+#: src/unikey-config.h
+msgid "Input mode"
+msgstr "Chế độ nhập"
+
+#: src/unikey-config.h
+msgid "Automatically adapt to password, URL, email and terminal fields"
+msgstr "Tự thích ứng với ô mật khẩu, URL, email và terminal"
+
+#: src/unikey-config.h
+msgid "Choose input mode for current app"
+msgstr "Chọn chế độ nhập cho ứng dụng hiện tại"
+
+#: src/unikey-config.h
+msgid "Restore keys of the current word"
+msgstr "Khôi phục phím gốc của từ hiện tại"
+
+#: src/unikey-config.h
+msgid "Delay after backspace (ms)"
+msgstr "Độ trễ sau backspace (ms)"
+
+#: src/unikey-config.h
+msgid "Per app mode"
+msgstr "Chế độ theo ứng dụng"
+
+#: src/unikey-config.h
+msgid "Pre-edit"
+msgstr "Pre-edit"
+
+#: src/unikey-config.h
+msgid "Surrounding Text"
+msgstr "Surrounding Text"
+
+#: src/unikey-config.h
+msgid "ForwardKeyEvent I (BackSpace)"
+msgstr "ForwardKeyEvent I (BackSpace)"
+
+#: src/unikey-config.h
+msgid "ForwardKeyEvent II (Shift+Left)"
+msgstr "ForwardKeyEvent II (Shift+Left)"
+
+#: src/unikey-config.h
+msgid "Forward as commit"
+msgstr "Forward as commit"
+
+#: src/unikey-config.h
+msgid "XTestFakeKeyEvent"
+msgstr "XTestFakeKeyEvent"
+
+#: src/unikey-config.h
+msgid "Turn off Vietnamese"
+msgstr "Tắt tiếng Việt"
+
+#: src/unikey-inputmode.cpp
+msgid "Use global setting"
+msgstr "Dùng cài đặt chung"
+
+#: src/unikey-inputmode.cpp
+msgid "Input mode for "
+msgstr "Chế độ nhập cho "
