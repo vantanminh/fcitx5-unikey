@@ -165,8 +165,13 @@ public:
             return;
         }
 
-        if (keyEvent.key().isSimple() &&
-            !keyEvent.rawKey().check(FcitxKey_space)) {
+        if (direct_.enabled()) {
+            if (!keyEvent.rawKey().states().testAny(KeyStates{
+                    KeyState::Ctrl, KeyState::Alt, KeyState::Super})) {
+                rebuildDirectWordState(keyEvent.rawKey().sym());
+            }
+        } else if (keyEvent.key().isSimple() &&
+                   !keyEvent.rawKey().check(FcitxKey_space)) {
             rebuildPreedit();
         }
         preedit(keyEvent);
@@ -197,11 +202,16 @@ public:
     // Let terminal slash commands reach the application unchanged. Returning
     // true means the key must not be filtered by the input method.
     bool terminalCommandKey(KeyEvent &keyEvent);
+    void clearRecentWord() {
+        recentWord_.clear();
+        recentSepCount_ = 0;
+    }
     void resetTerminalTracking() {
         terminalCommand_ = false;
         terminalCommandLength_ = 0;
         terminalSecureEntry_ = false;
         terminalLine_.clear();
+        clearRecentWord();
     }
     DirectCommit &direct() { return direct_; }
 
@@ -385,6 +395,137 @@ public:
         updatePreedit();
     }
 
+    void rebuildFromWordText(std::string_view word) {
+        if (word.empty()) {
+            return;
+        }
+        std::vector<VnLexiName> chars;
+        chars.reserve(MAX_LENGTH_VNWORD + 1);
+        for (uint32_t unicode : utf8::MakeUTF8CharRange(word)) {
+            auto ch = charToVnLexi(unicode);
+            if (ch == vnl_nonVnChar) {
+                return;
+            }
+            chars.push_back(ch);
+            if (chars.size() > MAX_LENGTH_VNWORD) {
+                return;
+            }
+        }
+        if (chars.empty()) {
+            return;
+        }
+        for (auto ch : chars) {
+            uic_.rebuildChar(ch);
+            syncState();
+        }
+        direct_.syncCommitted(preeditStr_);
+    }
+
+    void recordCommittedDirectWord(const std::string &committed) {
+        if (!direct_.enabled() || committed.empty()) {
+            clearRecentWord();
+            return;
+        }
+        const unsigned char last = static_cast<unsigned char>(committed.back());
+        if (!isWordBreakSym(last)) {
+            clearRecentWord();
+            return;
+        }
+        const std::string_view wordPart(committed.data(), committed.size() - 1);
+        if (wordPart.empty()) {
+            if (!recentWord_.empty() && recentSepCount_ < 8) {
+                ++recentSepCount_;
+            }
+            return;
+        }
+        size_t charCount = 0;
+        for (uint32_t unicode : utf8::MakeUTF8CharRange(wordPart)) {
+            if (!isVnChar(unicode) || ++charCount > MAX_LENGTH_VNWORD) {
+                clearRecentWord();
+                return;
+            }
+        }
+        recentWord_.assign(wordPart);
+        recentSepCount_ = 1;
+    }
+
+    void rebuildDirectWordState(KeySym sym) {
+        if (!direct_.enabled() || !*engine_->config().surroundingText ||
+            *engine_->config().oc != UkConv::XUTF8) {
+            return;
+        }
+        if (!uic_.isAtWordBeginning() || !preeditStr_.empty()) {
+            return;
+        }
+        if (sym <= FcitxKey_space || sym > FcitxKey_asciitilde ||
+            isWordBreakSym(static_cast<unsigned char>(sym))) {
+            return;
+        }
+
+        if (direct_.hasFreshSurroundingText()) {
+            clearRecentWord();
+            const auto &surrounding = ic_->surroundingText();
+            if (!surrounding.isValid() ||
+                surrounding.cursor() != surrounding.anchor()) {
+                return;
+            }
+            const auto &text = surrounding.text();
+            const auto cursor = surrounding.cursor();
+            const auto length = utf8::lengthValidated(text);
+            if (length == utf8::INVALID_LENGTH || cursor == 0 ||
+                cursor > length) {
+                return;
+            }
+            // Do not rebuild when the caret sits in the middle of a word.
+            if (cursor < length) {
+                auto atCursor = utf8::nextNChar(text.begin(), cursor);
+                uint32_t nextChar = 0;
+                utf8::getNextChar(atCursor, text.end(), &nextChar);
+                if (nextChar != utf8::INVALID_CHAR &&
+                    nextChar != utf8::NOT_ENOUGH_SPACE && isVnChar(nextChar)) {
+                    return;
+                }
+            }
+            std::vector<VnLexiName> chars;
+            chars.reserve(MAX_LENGTH_VNWORD + 1);
+            size_t startCharacter = 0;
+            if (cursor >= MAX_LENGTH_VNWORD + 1) {
+                startCharacter = cursor - MAX_LENGTH_VNWORD - 1;
+            }
+            auto start = utf8::nextNChar(text.begin(), startCharacter);
+            auto end = utf8::nextNChar(start, cursor - startCharacter);
+            for (uint32_t unicode : utf8::MakeUTF8CharRange(
+                     std::string_view(&*start, end - start))) {
+                auto ch = charToVnLexi(unicode);
+                if (ch == vnl_nonVnChar) {
+                    chars.clear();
+                } else {
+                    chars.push_back(ch);
+                }
+            }
+            if (chars.empty() || chars.size() > MAX_LENGTH_VNWORD) {
+                return;
+            }
+            for (auto ch : chars) {
+                uic_.rebuildChar(ch);
+                syncState();
+            }
+            direct_.syncCommitted(preeditStr_);
+            return;
+        }
+
+        // Fallback for clients without surrounding text (e.g. Chrome GTK /
+        // Electron XWayland / terminals) or when surrounding text is still
+        // catching up right after BackSpace deleted a trailing space.
+        if (recentSepCount_ == 0 && !recentWord_.empty()) {
+            std::string word = std::move(recentWord_);
+            recentWord_.clear();
+            rebuildFromWordText(word);
+        } else {
+            clearRecentWord();
+        }
+    }
+
     bool mayRebuildStateFromSurroundingText_ = false;
 
 private:
@@ -394,6 +535,8 @@ private:
     DirectCommit direct_;
     bool lastKeyWithShift_ = false;
     std::string preeditStr_;
+    std::string recentWord_;
+    size_t recentSepCount_ = 0;
     bool autoCommit_ = false;
     bool terminalCommand_ = false;
     int terminalCommandLength_ = 0;
@@ -693,6 +836,26 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
         uic_.backspacePress();
 
         if (uic_.backspaces() == 0 || preeditStr_.empty()) {
+            if (direct_.enabled() && preeditStr_.empty()) {
+                direct_.noteExternalBackspace();
+                if (recentSepCount_ > 0) {
+                    --recentSepCount_;
+                } else if (!recentWord_.empty()) {
+                    // Pop the last UTF-8 character from recentWord_.
+                    size_t i = recentWord_.size();
+                    while (i > 0) {
+                        --i;
+                        const unsigned char c =
+                            static_cast<unsigned char>(recentWord_[i]);
+                        if (c < 0x80 || c >= 0xC0) {
+                            break;
+                        }
+                    }
+                    recentWord_.erase(i);
+                }
+                reset();
+                return;
+            }
             commit();
             return;
         }
@@ -784,7 +947,9 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
         // commit string: if need
         if (!preeditStr_.empty()) {
             if (preeditStr_.back() == sym && isWordBreakSym(sym)) {
+                const std::string committed = preeditStr_;
                 commit();
+                recordCommittedDirectWord(committed);
                 keyEvent.filterAndAccept();
                 return;
             }
@@ -911,6 +1076,7 @@ void UnikeyEngine::updateUI(InputContext *ic) {
 }
 
 void UnikeyState::handleIgnoredKey() {
+    clearRecentWord();
     uic_.filter(0);
     syncState();
     commit();

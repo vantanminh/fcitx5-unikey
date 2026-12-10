@@ -83,6 +83,16 @@ public:
     void commit(const std::string &text);
     // Forget the current word, the text stays in the client.
     void reset();
+    // Synchronize committedStr_ to an existing word already in the client
+    // buffer (e.g. after rebuilding word state from surrounding text or
+    // backspacing over a trailing separator) without emitting any edit.
+    void syncCommitted(const std::string &text);
+    // Record that a client-handled BackSpace just modified the buffer so
+    // surrounding text is marked stale and commit pacing/settle stays safe.
+    void noteExternalBackspace();
+    // Returns true if valid surrounding text has been received since our last
+    // edit.
+    bool hasFreshSurroundingText() const;
     // Called on InputContextSurroundingTextUpdated. Advances surrounding-text
     // synchronization, self-verifies deleteSurroundingText support, and
     // immediately completes a correction waiting for fresh surrounding text.
@@ -192,6 +202,7 @@ private:
     bool browserCleanupCommitted_ = false;
     bool selectionDeletePending_ = false;
     bool pendingResetOnFocusOut_ = false;
+    bool verifyFocusBounceSurrounding_ = false;
     bool waiting_ = false;
     int fakeBackspace_ = 0;
     struct QueuedKey {
@@ -210,6 +221,7 @@ private:
     std::string replayLeadingDeleteKeptPrefix_;
     size_t replayInsert_ = 0;
     std::unique_ptr<EventSourceTime> timer_;
+    std::unique_ptr<EventSourceTime> focusOutTimer_;
     bool modeListOpen_ = false;
 };
 

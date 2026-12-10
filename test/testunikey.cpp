@@ -2588,6 +2588,10 @@ void testDirectCommitCorrectionDelay(Instance *instance,
         auto gnomeShellIc =
             std::make_shared<std::unique_ptr<SimulatedClientIC>>();
         auto termIc = std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto electronGtkIc =
+            std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto electronWlIc =
+            std::make_shared<std::unique_ptr<SimulatedClientIC>>();
 
         const std::string problemTelex =
             "dduowcj lieen ddooir hoawcj chuwx vowis daaus vuwaf naxy hoas maf "
@@ -2743,8 +2747,7 @@ void testDirectCommitCorrectionDelay(Instance *instance,
                 << "Chrome GTK Omnibox autocomplete got: ["
                 << (*gtkIc)->buffer() << "]";
             // End the word from 2A before starting 2B cleanly.
-            (*gtkIc)->focusOut();
-            (*gtkIc)->focusIn();
+            (*gtkIc)->sendCharKey(' ', true);
             // 2B. Mid-correction Reset + FocusOut + FocusIn bounce (exact
             // Chromium InputMethodContextImplGtk::Reset() behavior!).
             (*gtkIc)->clearBuffer();
@@ -2989,8 +2992,8 @@ void testDirectCommitCorrectionDelay(Instance *instance,
                 << (*gnomeShellIc)->buffer() << "]";
             (*gnomeShellIc)->focusOut();
             (*gnomeShellIc)->setInlineAutocompleteA(false);
-            (*gnomeShellIc)->clearBuffer();
             (*gnomeShellIc)->focusIn();
+            (*gnomeShellIc)->clearBuffer();
 
             // 6D. Multi-BackSpace erasing past replayBatch_ into keptPrefix_
             // during WaitSurrounding ("hoas" + BS x 3 -> "").
@@ -3113,6 +3116,206 @@ void testDirectCommitCorrectionDelay(Instance *instance,
                 << (*termIc)->buffer() << "]";
             (*termIc)->focusOut();
             termIc->reset();
+        });
+
+        // 8. Electron / Antigravity editor regression tests:
+        //    8A. XWayland GTK3 (no surrounding text) firing Reset -> FocusOut
+        //        -> FocusIn bounce after normal commits while waiting_ == false
+        //        (previously produced "tất car ba đojtư vaf không chuaưf...").
+        //    8B. Ozone-Wayland (Mutter + lagged surrounding text) firing Reset
+        //        -> FocusOut -> FocusIn bounce after normal commits.
+        //    8C. Direct-commit post-BackSpace word rebuild ("a " + BS + "a" ->
+        //        "â", "hoa " + BS + "s" -> "hóa", "hoa " + BS + BS + "o" ->
+        //        "hô", etc.) on both surrounding-text and no-surrounding-text
+        //        clients.
+        const std::string antigravityTelex =
+            "lamf ddaayf ddur taats car ba ddojtw vaf khoong chuawf ddojtw "
+            "naof ";
+        const std::string antigravityExpected =
+            "làm đầy đủ tất cả ba đợt và không chừa đợt nào ";
+
+        auto enqueueTypingWithBounce =
+            [&runner](
+                std::shared_ptr<std::unique_ptr<SimulatedClientIC>> icHolder,
+                const std::string &keys, uint64_t intervalUsec) {
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    char c = keys[i];
+                    runner->add(i == 0 ? 1000 : intervalUsec, [icHolder, c]() {
+                        (*icHolder)->sendCharKey(c, true);
+                        // Simulate Electron/Chromium Reset -> FocusOut ->
+                        // FocusIn bounce right after normal vowel/letter
+                        // commits when waiting_ == false.
+                        if (c == 'a' || c == 'o' || c == 't' || c == 'u') {
+                            (*icHolder)->reset();
+                            (*icHolder)->focusOut();
+                            (*icHolder)->focusIn();
+                        }
+                    });
+                }
+            };
+
+        runner->add(5000, [instance, unikey, electronGtkIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "dbus";
+            opts.programName = "antigravity";
+            opts.advertiseSurrounding = false;
+            opts.sendSurroundingUpdates = false;
+            opts.deferDone = false;
+            opts.forwardKeyDelayUsec = 5000;
+            *electronGtkIc =
+                std::make_unique<SimulatedClientIC>(instance, opts);
+            (*electronGtkIc)->focusIn();
+            instance->setCurrentInputMethod(electronGtkIc->get(), "unikey",
+                                            false);
+        });
+        enqueueTypingWithBounce(electronGtkIc, antigravityTelex, 8000);
+        runner->add(120000, [electronGtkIc, antigravityExpected]() {
+            FCITX_ASSERT((*electronGtkIc)->buffer() == antigravityExpected)
+                << "Electron GTK bounce got: [" << (*electronGtkIc)->buffer()
+                << "] expected: [" << antigravityExpected << "]";
+            // 8C (no-surrounding client): "a " + BS + "a" -> "â",
+            // "hoa " + BS + "s" -> "hóa", "a  " + BS + BS + "a" -> "â",
+            // "hoa " + BS + BS + "o" -> "hô", "a " + BS + "b" -> "ab",
+            // "a " + "a" -> "a a".
+            (*electronGtkIc)->clearBuffer();
+            (*electronGtkIc)->sendCharKey('a', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+            (*electronGtkIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*electronGtkIc)->sendCharKey('a', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+        });
+        runner->add(100000, [electronGtkIc]() {
+            FCITX_ASSERT((*electronGtkIc)->buffer() == "â ")
+                << "No-surrounding a+space+BS+a got: ["
+                << (*electronGtkIc)->buffer() << "]";
+            (*electronGtkIc)->clearBuffer();
+            for (char c : std::string("hoa ")) {
+                (*electronGtkIc)->sendCharKey(c, true);
+            }
+            (*electronGtkIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*electronGtkIc)->sendCharKey('s', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+        });
+        runner->add(100000, [electronGtkIc]() {
+            FCITX_ASSERT((*electronGtkIc)->buffer() == "hóa ")
+                << "No-surrounding hoa+space+BS+s got: ["
+                << (*electronGtkIc)->buffer() << "]";
+            (*electronGtkIc)->clearBuffer();
+            (*electronGtkIc)->sendCharKey('a', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+            (*electronGtkIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*electronGtkIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*electronGtkIc)->sendCharKey('a', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+        });
+        runner->add(100000, [electronGtkIc]() {
+            FCITX_ASSERT((*electronGtkIc)->buffer() == "â ")
+                << "No-surrounding a+2spaces+2BS+a got: ["
+                << (*electronGtkIc)->buffer() << "]";
+            (*electronGtkIc)->clearBuffer();
+            for (char c : std::string("hoa ")) {
+                (*electronGtkIc)->sendCharKey(c, true);
+            }
+            (*electronGtkIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*electronGtkIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*electronGtkIc)->sendCharKey('o', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+        });
+        runner->add(100000, [electronGtkIc]() {
+            FCITX_ASSERT((*electronGtkIc)->buffer() == "hô ")
+                << "No-surrounding hoa+space+2BS+o got: ["
+                << (*electronGtkIc)->buffer() << "]";
+            (*electronGtkIc)->clearBuffer();
+            (*electronGtkIc)->sendCharKey('a', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+            (*electronGtkIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*electronGtkIc)->sendCharKey('b', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+            (*electronGtkIc)->sendCharKey('a', true);
+            (*electronGtkIc)->sendCharKey(' ', true);
+            (*electronGtkIc)->sendCharKey('a', true);
+        });
+        runner->add(100000, [electronGtkIc]() {
+            FCITX_ASSERT((*electronGtkIc)->buffer() == "ab a a")
+                << "No-surrounding ab / a a got: ["
+                << (*electronGtkIc)->buffer() << "]";
+            (*electronGtkIc)->focusOut();
+            electronGtkIc->reset();
+        });
+
+        // 8B + 8C on Electron Ozone-Wayland (Mutter + lagged surrounding text).
+        runner->add(5000, [instance, unikey, electronWlIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "ibus";
+            opts.programName = "gnome-shell";
+            opts.advertiseSurrounding = true;
+            opts.sendSurroundingUpdates = true;
+            opts.deferDone = true;
+            opts.surroundingLagUsec = 3000;
+            opts.forwardKeyDelayUsec = 0;
+            *electronWlIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*electronWlIc)->focusIn();
+            instance->setCurrentInputMethod(electronWlIc->get(), "unikey",
+                                            false);
+        });
+        enqueueTypingWithBounce(electronWlIc, antigravityTelex, 8000);
+        runner->add(120000, [electronWlIc, antigravityExpected]() {
+            FCITX_ASSERT((*electronWlIc)->buffer() == antigravityExpected)
+                << "Electron Wayland bounce got: [" << (*electronWlIc)->buffer()
+                << "] expected: [" << antigravityExpected << "]";
+            FCITX_ASSERT((*electronWlIc)->commitOverwrites() == 0);
+            // 8C (Wayland SurroundingText): "a " + BS + "a" -> "â",
+            // plus external caret click at end of "hoa" + "s" -> "hóa".
+            (*electronWlIc)->clearBuffer();
+            (*electronWlIc)->sendCharKey('a', true);
+        });
+        runner->add(15000, [electronWlIc]() {
+            (*electronWlIc)->sendCharKey(' ', true);
+        });
+        runner->add(15000, [electronWlIc]() {
+            (*electronWlIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+        });
+        runner->add(15000, [electronWlIc]() {
+            (*electronWlIc)->sendCharKey('a', true);
+        });
+        runner->add(50000, [electronWlIc]() {
+            FCITX_ASSERT((*electronWlIc)->buffer() == "â")
+                << "Wayland a+space+BS+a got: [" << (*electronWlIc)->buffer()
+                << "]";
+            // Only the user's own BackSpace (1) was applied; "a" -> "â" used
+            // atomic deleteSurroundingText with 0 injected BackSpaces.
+            FCITX_ASSERT((*electronWlIc)->forwardedBackspaces() == 1)
+                << "Expected only 1 user BackSpace, got: "
+                << (*electronWlIc)->forwardedBackspaces();
+            FCITX_ASSERT((*electronWlIc)->deleteSurroundingCount() > 0);
+        });
+        runner->add(230000, [electronWlIc]() {
+            (*electronWlIc)->moveCaretExternally("hoa", 3);
+            (*electronWlIc)->sendCharKey('s', true);
+        });
+        runner->add(50000, [electronWlIc]() {
+            FCITX_ASSERT((*electronWlIc)->buffer() == "hóa")
+                << "Wayland caret-at-end hoa+s got: ["
+                << (*electronWlIc)->buffer() << "]";
+            (*electronWlIc)->focusOut();
+            electronWlIc->reset();
         });
 
         runner->start();

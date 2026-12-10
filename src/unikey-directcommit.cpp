@@ -42,6 +42,7 @@ constexpr uint64_t PerBackspaceDelayUsec = 8000;
 constexpr uint64_t ResumeReplayDelayUsec = 15000;
 constexpr uint64_t XTestFallbackExtraUsec = 250000;
 constexpr uint64_t SelfResetIgnoreWindowUsec = 200000;
+constexpr uint64_t FocusOutBounceDelayUsec = 50000;
 constexpr size_t MaxVerifySuffixBytes = 64;
 
 bool isModifierKey(KeySym sym) {
@@ -58,6 +59,33 @@ bool isPlainTextKey(const Key &key) {
     }
     const auto chr = Key::keySymToUnicode(key.sym());
     return chr >= 0x20 && chr != 0x7f;
+}
+
+bool matchesCommittedOrPrefix(std::string_view beforeCursor,
+                              std::string_view committed) {
+    if (committed.empty()) {
+        return true;
+    }
+    if (beforeCursor.size() >= committed.size() &&
+        beforeCursor.ends_with(committed)) {
+        return true;
+    }
+    // A surrounding-text update can lag 1+ keystrokes behind our latest commit,
+    // so matching any non-empty UTF-8 prefix of committedStr_ indicates an
+    // in-flight update rather than an external cursor jump.
+    for (auto it = committed.begin(); it != committed.end();) {
+        it = utf8::nextChar(it);
+        if (it == committed.end()) {
+            break;
+        }
+        const std::string_view prefix(
+            committed.data(), static_cast<size_t>(it - committed.begin()));
+        if (beforeCursor.size() >= prefix.size() &&
+            beforeCursor.ends_with(prefix)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace
@@ -136,6 +164,9 @@ bool DirectCommit::hasQueuedNonTextKeyPress(KeySym sym) const {
 }
 
 void DirectCommit::keyEvent(KeyEvent &keyEvent) {
+    if (focusOutTimer_) {
+        focusOutTimer_.reset();
+    }
     if (waiting_) {
         const auto sym = keyEvent.rawKey().sym();
         if (keyEvent.isRelease()) {
@@ -221,11 +252,33 @@ void DirectCommit::reset() {
     if (modeListOpen_) {
         closeModeList();
     }
+    focusOutTimer_.reset();
+    verifyFocusBounceSurrounding_ = false;
     committedStr_.clear();
     firstCorrectionInWord_ = true;
     verifySurroundingPending_ = false;
     verifyGoodSuffix_.clear();
     verifyBadSuffix_.clear();
+}
+
+void DirectCommit::syncCommitted(const std::string &text) {
+    committedStr_ = text;
+    firstCorrectionInWord_ = true;
+}
+
+void DirectCommit::noteExternalBackspace() {
+    lastCommitAt_ = now(CLOCK_MONOTONIC);
+    lastEditSurroundingEpoch_ = surroundingEpoch_;
+    verifySurroundingPending_ = false;
+    verifyGoodSuffix_.clear();
+    verifyBadSuffix_.clear();
+}
+
+bool DirectCommit::hasFreshSurroundingText() const {
+    return !waiting_ && !replaying_ &&
+           ic_->capabilityFlags().test(CapabilityFlag::SurroundingText) &&
+           ic_->surroundingText().isValid() &&
+           surroundingEpoch_ > lastEditSurroundingEpoch_;
 }
 
 void DirectCommit::disarmTimer() {
@@ -307,6 +360,33 @@ void DirectCommit::onSurroundingTextUpdated() {
         return;
     }
 
+    // After surviving a FocusOut -> FocusIn bounce on a shared compositor IC
+    // (GNOME Shell), verify that the newly focused text field actually still
+    // matches our active word; if the user switched windows, reset now.
+    if (verifyFocusBounceSurrounding_) {
+        verifyFocusBounceSurrounding_ = false;
+        if (!waiting_ && !replaying_ && !committedStr_.empty()) {
+            const auto &text = surrounding.text();
+            const auto length = utf8::lengthValidated(text);
+            const auto cursor = surrounding.cursor();
+            if (length != utf8::INVALID_LENGTH && cursor <= length) {
+                const auto cursorBytes =
+                    utf8::ncharByteLength(text.begin(), cursor);
+                if (cursorBytes >= 0) {
+                    const std::string_view beforeCursor(
+                        text.data(), static_cast<size_t>(cursorBytes));
+                    const bool matches =
+                        surrounding.cursor() == surrounding.anchor() &&
+                        matchesCommittedOrPrefix(beforeCursor, committedStr_);
+                    if (!matches && resetState_) {
+                        resetState_();
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     // In direct-commit mode there is no active preedit, so Wayland clients
     // like Chromium may move the caret on mouse click by updating surrounding
     // text without sending Reset. If the text before the cursor no longer
@@ -361,9 +441,8 @@ bool DirectCommit::handleClientReset() {
         return true;
     }
     // Only trust surrounding text to prove an external cursor move if a fresh
-    // update had already arrived after our last edit; stale surrounding text
-    // from before an in-flight commit or atomic replacement does not match the
-    // new committedStr_.
+    // update had already arrived after our last edit AND does not merely match
+    // an in-flight prefix from an earlier keystroke.
     if (hadFreshSurrounding) {
         const auto &surrounding = ic_->surroundingText();
         if (surrounding.isValid()) {
@@ -378,8 +457,7 @@ bool DirectCommit::handleClientReset() {
                         text.data(), static_cast<size_t>(cursorBytes));
                     const bool matchesCommitted =
                         surrounding.cursor() == surrounding.anchor() &&
-                        beforeCursor.size() >= committedStr_.size() &&
-                        beforeCursor.ends_with(committedStr_);
+                        matchesCommittedOrPrefix(beforeCursor, committedStr_);
                     if (!matchesCommitted) {
                         return true;
                     }
@@ -391,28 +469,69 @@ bool DirectCommit::handleClientReset() {
 }
 
 bool DirectCommit::handleFocusOut() {
-    if (!waiting_) {
-        pendingResetOnFocusOut_ = false;
-        if (isSharedCompositorIC()) {
-            // GNOME Shell reuses one IBus InputContext across all windows, so
-            // per-app surrounding capabilities must be re-probed on window
-            // switch.
-            surroundingDeleteUnsupported_ = false;
-            hasVerifiedSurroundingText_ = false;
-        }
-        return true;
+    if (waiting_) {
+        // Chromium GTK and Electron/Ozone-Wayland Reset() synchronously fire
+        // focus_out() followed by focus_in(). Defer aborting until the timer
+        // fires so a focus bounce lets the correction finish cleanly while a
+        // real window switch aborts safely.
+        pendingResetOnFocusOut_ = true;
+        return false;
     }
-    // Chromium GTK's Reset() synchronously fires focus_out() followed by
-    // focus_in(). Defer aborting until the timer fires so a focus bounce lets
-    // the correction finish cleanly while a real window switch aborts safely.
-    pendingResetOnFocusOut_ = true;
-    return false;
+    pendingResetOnFocusOut_ = false;
+    const auto nowUs = now(CLOCK_MONOTONIC);
+    if (!committedStr_.empty() && lastCommitAt_ != 0 &&
+        nowUs >= lastCommitAt_ &&
+        nowUs - lastCommitAt_ <= SelfResetIgnoreWindowUsec) {
+        // Even when no correction is pending, Electron / Chromium rich editors
+        // frequently trigger Reset() -> FocusOut -> FocusIn after a normal
+        // character commit. Defer resetting briefly so a focus bounce keeps
+        // mid-word Vietnamese composition intact while a real focus loss resets
+        // cleanly.
+        focusOutTimer_.reset();
+        focusOutTimer_ = engine_->instance()->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC, nowUs + FocusOutBounceDelayUsec, 0,
+            [this](EventSourceTime *, uint64_t) {
+                focusOutTimer_.reset();
+                if (!ic_->hasFocus()) {
+                    if (isSharedCompositorIC()) {
+                        surroundingDeleteUnsupported_ = false;
+                        hasVerifiedSurroundingText_ = false;
+                    }
+                    if (resetState_) {
+                        resetState_();
+                    }
+                }
+                return false;
+            });
+        return false;
+    }
+    focusOutTimer_.reset();
+    if (isSharedCompositorIC()) {
+        // GNOME Shell reuses one IBus InputContext across all windows, so
+        // per-app surrounding capabilities must be re-probed on window switch.
+        surroundingDeleteUnsupported_ = false;
+        hasVerifiedSurroundingText_ = false;
+    }
+    return true;
 }
 
-void DirectCommit::handleFocusIn() { pendingResetOnFocusOut_ = false; }
+void DirectCommit::handleFocusIn() {
+    pendingResetOnFocusOut_ = false;
+    if (focusOutTimer_) {
+        focusOutTimer_.reset();
+        if (ic_->capabilityFlags().test(CapabilityFlag::SurroundingText)) {
+            lastEditSurroundingEpoch_ = surroundingEpoch_;
+            if (isSharedCompositorIC()) {
+                verifyFocusBounceSurrounding_ = true;
+            }
+        }
+    }
+}
 
 void DirectCommit::cancelPending() {
     pendingResetOnFocusOut_ = false;
+    focusOutTimer_.reset();
+    verifyFocusBounceSurrounding_ = false;
     // Drain any pending correction completely so state->reset() never runs
     // while a timer or queued correction is still armed.
     for (int guard = 0; waiting_ && guard < 32; ++guard) {
