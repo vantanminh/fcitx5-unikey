@@ -118,12 +118,14 @@ bool DirectCommit::browserContext() const {
     static constexpr const char *browserPrograms[] = {
         "google-chrome",  "chrome", "chromium", "firefox", "brave",
         "microsoft-edge", "edge",   "opera",    "vivaldi", "zen",
-        "librewolf",      "arc"};
+        "librewolf",      "arc",    "floorp",   "waterfox"};
     const auto program = lower(ic_->program());
     for (const auto *browser : browserPrograms) {
-        if (program == browser ||
-            (std::string_view(browser).size() >= 6 &&
-             program.find(browser) != std::string::npos)) {
+        const std::string_view name(browser);
+        if (program == name ||
+            (program.size() > name.size() && program.starts_with(name) &&
+             (program[name.size()] == '-' || program[name.size()] == '.')) ||
+            (name.size() >= 6 && program.find(name) != std::string::npos)) {
             return true;
         }
     }
@@ -140,10 +142,18 @@ bool DirectCommit::terminalContext() const {
         "terminator",     "ptyxis", "blackbox", "ghostty",   "st"};
     const auto program = lower(ic_->program());
     for (const auto *terminal : terminalPrograms) {
-        const bool exact = program == terminal;
-        const bool substring = std::string_view(terminal) != "st" &&
-                               program.find(terminal) != std::string::npos;
-        if (exact || substring) {
+        const std::string_view name(terminal);
+        const bool exact = program == name;
+        const bool shortName = name == "st" || name == "foot" || name == "kgx";
+        const bool delimited =
+            program.size() > name.size() &&
+            ((program.starts_with(name) &&
+              (program[name.size()] == '-' || program[name.size()] == '.')) ||
+             (program.ends_with(name) &&
+              program[program.size() - name.size() - 1] == '.'));
+        const bool substring =
+            !shortName && program.find(name) != std::string::npos;
+        if (exact || delimited || substring) {
             return true;
         }
     }
@@ -301,7 +311,14 @@ bool DirectCommit::preKeyEvent(KeyEvent &keyEvent,
         return true;
     }
     InputMode mode;
-    return !resolveMode(&mode);
+    if (!resolveMode(&mode)) {
+        if (waiting_) {
+            clearPendingState();
+            queue_.clear();
+        }
+        return true;
+    }
+    return false;
 }
 
 void UnikeyEngine::initInputModeAction() {

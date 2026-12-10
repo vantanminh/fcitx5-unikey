@@ -134,7 +134,26 @@ class UnikeyState final : public InputContextProperty {
 public:
     UnikeyState(UnikeyEngine *engine, InputContext *ic)
         : engine_(engine), uic_(engine->im()), ic_(ic),
-          direct_(engine, ic, [this](KeyEvent &event) { keyEvent(event); }) {}
+          direct_(
+              engine, ic, [this](KeyEvent &event) { processKey(event); },
+              [this]() {
+                  resetTerminalTracking();
+                  reset();
+              }) {}
+
+    void processKey(KeyEvent &keyEvent) {
+        if (!keyEvent.isRelease() &&
+            keyEvent.key().checkKeyList(*engine_->config().restoreKey) &&
+            restoreKeys()) {
+            keyEvent.filterAndAccept();
+            return;
+        }
+        if (terminalProtectionKey(keyEvent) || terminalCommandKey(keyEvent)) {
+            return;
+        }
+        rebuildFromSurroundingText();
+        this->keyEvent(keyEvent);
+    }
 
     void keyEvent(KeyEvent &keyEvent) {
         // Ignore all key release.
@@ -210,7 +229,9 @@ public:
         direct_.reset();
         terminalCommand_ = false;
         terminalCommandLength_ = 0;
-        updatePreedit();
+        if (!direct_.enabled()) {
+            updatePreedit();
+        }
         lastShiftPressed_ = FcitxKey_None;
     }
 
@@ -472,6 +493,7 @@ UnikeyEngine::UnikeyEngine(Instance *instance)
             auto *ic = icEvent.inputContext();
             auto *state = ic->propertyFor(&factory_);
             state->mayRebuildStateFromSurroundingText_ = true;
+            state->direct().onSurroundingTextUpdated();
         }));
 
     initInputModeAction();
@@ -493,6 +515,7 @@ void UnikeyEngine::activate(const InputMethodEntry & /*entry*/,
     auto *ic = event.inputContext();
     updateUI(ic);
     auto *state = ic->propertyFor(&factory_);
+    state->direct().handleFocusIn();
     if (ic->capabilityFlags().test(CapabilityFlag::SurroundingText)) {
         state->mayRebuildStateFromSurroundingText_ = true;
     }
@@ -514,17 +537,6 @@ void UnikeyEngine::keyEvent(const InputMethodEntry & /*entry*/,
     if (state->direct().preKeyEvent(keyEvent, [state] { state->commit(); })) {
         return;
     }
-    if (!keyEvent.isRelease() &&
-        keyEvent.key().checkKeyList(*config_.restoreKey) &&
-        state->restoreKeys()) {
-        keyEvent.filterAndAccept();
-        return;
-    }
-    if (state->terminalProtectionKey(keyEvent) ||
-        state->terminalCommandKey(keyEvent)) {
-        return;
-    }
-    state->rebuildFromSurroundingText();
     state->direct().keyEvent(keyEvent);
 }
 
@@ -684,7 +696,7 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
             commit();
             return;
         }
-        if (static_cast<int>(preeditStr_.length()) <= uic_.backspaces()) {
+        if (static_cast<int>(utf8::length(preeditStr_)) <= uic_.backspaces()) {
             preeditStr_.clear();
             autoCommit_ = true;
         } else {
@@ -790,13 +802,27 @@ void UnikeyState::preedit(KeyEvent &keyEvent) {
 
 void UnikeyEngine::reset(const InputMethodEntry & /*entry*/,
                          InputContextEvent &event) {
-    auto *state = event.inputContext()->propertyFor(&factory_);
-    state->direct().cancelPending();
+    auto *ic = event.inputContext();
+    auto *state = ic->propertyFor(&factory_);
+    if (state->direct().enabled()) {
+        if (event.type() == EventType::InputContextReset) {
+            if (!state->direct().handleClientReset()) {
+                return;
+            }
+        } else if (event.type() == EventType::InputContextFocusOut) {
+            if (!state->direct().handleFocusOut()) {
+                return;
+            }
+        } else {
+            state->direct().cancelPending();
+        }
+    } else {
+        state->direct().cancelPending();
+    }
     state->resetTerminalTracking();
     state->reset();
     if (event.type() == EventType::InputContextReset) {
-        if (event.inputContext()->capabilityFlags().test(
-                CapabilityFlag::SurroundingText)) {
+        if (ic->capabilityFlags().test(CapabilityFlag::SurroundingText)) {
             state->mayRebuildStateFromSurroundingText_ = true;
         }
     }
@@ -902,7 +928,7 @@ void UnikeyState::commit() {
 void UnikeyState::syncState(KeySym sym) {
     // process result of ukengine
     if (uic_.backspaces() > 0) {
-        if (static_cast<int>(preeditStr_.length()) <= uic_.backspaces()) {
+        if (static_cast<int>(utf8::length(preeditStr_)) <= uic_.backspaces()) {
             preeditStr_.clear();
         } else {
             eraseChars(uic_.backspaces());

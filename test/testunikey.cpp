@@ -6,6 +6,7 @@
  */
 #include "testdir.h"
 #include "testfrontend_public.h"
+#include <deque>
 #include <fcitx-config/rawconfig.h>
 #include <fcitx-utils/capabilityflags.h>
 #include <fcitx-utils/event.h>
@@ -16,13 +17,19 @@
 #include <fcitx-utils/macros.h>
 #include <fcitx-utils/standardpaths.h>
 #include <fcitx-utils/testing.h>
+#include <fcitx-utils/utf8.h>
 #include <fcitx/addonmanager.h>
+#include <fcitx/inputcontext.h>
+#include <fcitx/inputcontextmanager.h>
 #include <fcitx/inputmethodgroup.h>
 #include <fcitx/inputmethodmanager.h>
 #include <fcitx/inputpanel.h>
 #include <fcitx/instance.h>
+#include <functional>
 #include <map>
+#include <memory>
 #include <string>
+#include <vector>
 
 using namespace fcitx;
 
@@ -2100,9 +2107,445 @@ void testDirectCommit(Instance *instance) {
     });
 }
 
-void testDirectCommitCorrectionDelay(
-    Instance *instance, std::unique_ptr<EventSource> &exitWatcher) {
-    instance->eventDispatcher().schedule([instance, &exitWatcher]() {
+class SimulatedClientIC : public InputContext {
+public:
+    struct Options {
+        std::string frontendName = "ibus";
+        std::string programName = "google-chrome";
+        bool advertiseSurrounding = true;
+        bool sendSurroundingUpdates = true;
+        bool ignoreDeleteSurrounding = false;
+        bool deferDone = true; // Models Mutter zwp_text_input_v3 defer_done
+        bool inlineAutocompleteA = false;
+        bool terminal = false;
+        uint64_t surroundingLagUsec = 0;
+        uint64_t forwardKeyDelayUsec = 5000;
+    };
+
+    SimulatedClientIC(Instance *instance, Options opts)
+        : InputContext(instance->inputContextManager(), opts.programName),
+          instance_(instance), opts_(std::move(opts)) {
+        CapabilityFlags flags = CapabilityFlag::Preedit;
+        if (opts_.advertiseSurrounding) {
+            flags |= CapabilityFlag::SurroundingText;
+        }
+        if (opts_.terminal) {
+            flags |= CapabilityFlag::Terminal;
+        }
+        setCapabilityFlags(flags);
+        created();
+    }
+
+    ~SimulatedClientIC() override { destroy(); }
+
+    const char *frontend() const override { return opts_.frontendName.c_str(); }
+
+    const std::string &buffer() const { return buffer_; }
+    size_t commitOverwrites() const { return commitOverwrites_; }
+    size_t forwardedBackspaces() const { return forwardedBackspaces_; }
+    size_t forwardedShiftLefts() const { return forwardedShiftLefts_; }
+    size_t deleteSurroundingCount() const { return deleteSurroundingCount_; }
+    size_t commitsAfterFocusLoss() const { return commitsAfterFocusLoss_; }
+    size_t keysAfterFocusLoss() const { return keysAfterFocusLoss_; }
+
+    void setIgnoreDeleteSurrounding(bool ignore) {
+        opts_.ignoreDeleteSurrounding = ignore;
+    }
+    void setInlineAutocompleteA(bool enable) {
+        opts_.inlineAutocompleteA = enable;
+    }
+
+    void clearBuffer() {
+        buffer_.clear();
+        cursor_ = 0;
+        anchor_ = 0;
+        shiftHeld_ = false;
+        commitOverwrites_ = 0;
+        forwardedBackspaces_ = 0;
+        forwardedShiftLefts_ = 0;
+        deleteSurroundingCount_ = 0;
+        commitsAfterFocusLoss_ = 0;
+        keysAfterFocusLoss_ = 0;
+        hasPendingCommit_ = false;
+        hasPendingDelete_ = false;
+        pendingCommit_.clear();
+        doneTimer_.reset();
+        surroundingTimer_.reset();
+        forwardTimers_.clear();
+        if (opts_.sendSurroundingUpdates) {
+            pushSurroundingNow();
+        }
+    }
+
+    void moveCaretExternally(const std::string &newText, size_t newCursor) {
+        buffer_ = newText;
+        cursor_ = newCursor;
+        anchor_ = newCursor;
+        if (opts_.sendSurroundingUpdates) {
+            pushSurroundingNow();
+        }
+    }
+
+    void sendCharKey(char c, bool sendRelease = true) {
+        const bool upper = (c >= 'A' && c <= 'Z');
+        if (upper) {
+            KeyEvent shiftPress(this, Key(FcitxKey_Shift_L, KeyStates(), 50),
+                                false);
+            if (!keyEvent(shiftPress)) {
+                shiftHeld_ = true;
+            }
+        }
+        Key key(static_cast<KeySym>(static_cast<unsigned char>(c)),
+                upper ? KeyStates(KeyState::Shift) : KeyStates(), 0);
+        KeyEvent press(this, key, false);
+        if (!keyEvent(press)) {
+            flushDoneNow();
+            insertTextNow(std::string(1, c));
+        }
+        if (sendRelease) {
+            KeyEvent release(this, key, true);
+            keyEvent(release);
+        }
+        if (upper) {
+            KeyEvent shiftRel(this, Key(FcitxKey_Shift_L, KeyState::Shift, 50),
+                              true);
+            if (!keyEvent(shiftRel)) {
+                shiftHeld_ = false;
+            }
+        }
+    }
+
+    void sendSpecialKey(KeySym sym, uint32_t code = 0,
+                        bool sendRelease = true) {
+        Key key(sym, KeyStates(), code);
+        KeyEvent press(this, key, false);
+        if (!keyEvent(press)) {
+            flushDoneNow();
+            applyForwardedKey(key, false);
+        }
+        if (sendRelease) {
+            KeyEvent release(this, key, true);
+            if (!keyEvent(release)) {
+                applyForwardedKey(key, true);
+            }
+        }
+    }
+
+    void setOnCommitCallback(std::function<void(const std::string &)> cb) {
+        onCommit_ = std::move(cb);
+    }
+
+protected:
+    void commitStringImpl(const std::string &text) override {
+        if (!hasFocus()) {
+            ++commitsAfterFocusLoss_;
+        }
+        if (opts_.deferDone) {
+            if (hasPendingCommit_) {
+                ++commitOverwrites_;
+            }
+            pendingCommit_ = text;
+            hasPendingCommit_ = true;
+            scheduleDone();
+            return;
+        }
+        insertTextNow(text);
+        if (onCommit_) {
+            onCommit_(text);
+        }
+    }
+
+    void deleteSurroundingTextImpl(int offset, unsigned int size) override {
+        ++deleteSurroundingCount_;
+        if (opts_.deferDone) {
+            pendingDeleteOffset_ = offset;
+            pendingDeleteSize_ = size;
+            hasPendingDelete_ = true;
+            scheduleDone();
+            return;
+        }
+        if (!opts_.ignoreDeleteSurrounding) {
+            deleteRangeNow(offset, size);
+        }
+    }
+
+    void forwardKeyImpl(const ForwardKeyEvent &event) override {
+        if (!hasFocus()) {
+            ++keysAfterFocusLoss_;
+        }
+        const Key key = event.rawKey();
+        const bool isRelease = event.isRelease();
+        if (opts_.forwardKeyDelayUsec == 0) {
+            applyForwardedKey(key, isRelease);
+            return;
+        }
+        auto timer = instance_->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + opts_.forwardKeyDelayUsec,
+            0, [this, key, isRelease](EventSourceTime *, uint64_t) {
+                applyForwardedKey(key, isRelease);
+                return false;
+            });
+        forwardTimers_.push_back(std::move(timer));
+    }
+
+    void updatePreeditImpl() override {}
+
+private:
+    void scheduleDone() {
+        if (doneTimer_) {
+            return;
+        }
+        doneTimer_ = instance_->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + 1000, 0,
+            [this](EventSourceTime *, uint64_t) {
+                doneTimer_.reset();
+                applyDone();
+                return false;
+            });
+    }
+
+    void flushDoneNow() {
+        if (!doneTimer_) {
+            return;
+        }
+        doneTimer_.reset();
+        applyDone();
+    }
+
+    void applyDone() {
+        const bool hadDelete = hasPendingDelete_;
+        const int delOffset = pendingDeleteOffset_;
+        const unsigned int delSize = pendingDeleteSize_;
+        const bool hadCommit = hasPendingCommit_;
+        const std::string commitText = std::move(pendingCommit_);
+        hasPendingDelete_ = false;
+        hasPendingCommit_ = false;
+        pendingCommit_.clear();
+
+        if (hadDelete && !opts_.ignoreDeleteSurrounding) {
+            deleteRangeNow(delOffset, delSize);
+        }
+        if (hadCommit) {
+            insertTextNow(commitText);
+            if (onCommit_) {
+                onCommit_(commitText);
+            }
+        }
+    }
+
+    void deleteRangeNow(int offset, unsigned int size) {
+        if (offset > 0 || static_cast<int>(size) + offset < 0) {
+            return;
+        }
+        const size_t minSel = std::min(cursor_, anchor_);
+        const size_t maxSel = std::max(cursor_, anchor_);
+        const size_t before = static_cast<size_t>(-offset);
+        const size_t after = size - before;
+        const size_t startChar = before > minSel ? 0 : minSel - before;
+        const size_t totalLen = utf8::length(buffer_);
+        const size_t endChar = std::min(totalLen, maxSel + after);
+        const auto startByte =
+            utf8::ncharByteLength(buffer_.begin(), startChar);
+        const auto endByte = utf8::ncharByteLength(buffer_.begin(), endChar);
+        buffer_.erase(startByte, endByte - startByte);
+        cursor_ = startChar;
+        anchor_ = startChar;
+        scheduleSurroundingUpdate();
+    }
+
+    void insertTextNow(const std::string &text) {
+        if (opts_.terminal) {
+            size_t pos = 0;
+            while (pos < text.size()) {
+                if (text[pos] == '\b') {
+                    if (cursor_ > 0) {
+                        const auto startByte =
+                            utf8::ncharByteLength(buffer_.begin(), cursor_ - 1);
+                        const auto endByte =
+                            utf8::ncharByteLength(buffer_.begin(), cursor_);
+                        buffer_.erase(startByte, endByte - startByte);
+                        --cursor_;
+                        anchor_ = cursor_;
+                    }
+                    ++pos;
+                    continue;
+                }
+                const size_t nextBs = text.find('\b', pos);
+                const std::string chunk = text.substr(
+                    pos, nextBs == std::string::npos ? std::string::npos
+                                                     : nextBs - pos);
+                const auto posByte =
+                    utf8::ncharByteLength(buffer_.begin(), cursor_);
+                buffer_.insert(posByte, chunk);
+                cursor_ += utf8::length(chunk);
+                anchor_ = cursor_;
+                pos = nextBs;
+            }
+            scheduleSurroundingUpdate();
+            return;
+        }
+        const size_t minSel = std::min(cursor_, anchor_);
+        const size_t maxSel = std::max(cursor_, anchor_);
+        if (minSel != maxSel) {
+            const auto startByte =
+                utf8::ncharByteLength(buffer_.begin(), minSel);
+            const auto endByte = utf8::ncharByteLength(buffer_.begin(), maxSel);
+            buffer_.erase(startByte, endByte - startByte);
+            cursor_ = minSel;
+            anchor_ = minSel;
+        }
+        const auto posByte = utf8::ncharByteLength(buffer_.begin(), cursor_);
+        buffer_.insert(posByte, text);
+        cursor_ += utf8::length(text);
+        anchor_ = cursor_;
+
+        if (opts_.inlineAutocompleteA && buffer_ == "a" && cursor_ == 1) {
+            buffer_ = "amazon.com";
+            cursor_ = 1;
+            anchor_ = 10;
+        }
+        scheduleSurroundingUpdate();
+    }
+
+    void applyForwardedKey(const Key &key, bool isRelease) {
+        const auto sym = key.sym();
+        if (sym == FcitxKey_Shift_L || sym == FcitxKey_Shift_R) {
+            shiftHeld_ = !isRelease;
+            return;
+        }
+        if (isRelease) {
+            return;
+        }
+        if (sym == FcitxKey_BackSpace) {
+            ++forwardedBackspaces_;
+            if (cursor_ != anchor_) {
+                const size_t minSel = std::min(cursor_, anchor_);
+                const size_t maxSel = std::max(cursor_, anchor_);
+                const auto startByte =
+                    utf8::ncharByteLength(buffer_.begin(), minSel);
+                const auto endByte =
+                    utf8::ncharByteLength(buffer_.begin(), maxSel);
+                buffer_.erase(startByte, endByte - startByte);
+                cursor_ = minSel;
+                anchor_ = minSel;
+            } else if (cursor_ > 0) {
+                const auto startByte =
+                    utf8::ncharByteLength(buffer_.begin(), cursor_ - 1);
+                const auto endByte =
+                    utf8::ncharByteLength(buffer_.begin(), cursor_);
+                buffer_.erase(startByte, endByte - startByte);
+                --cursor_;
+                anchor_ = cursor_;
+            }
+            scheduleSurroundingUpdate();
+        } else if (sym == FcitxKey_Left) {
+            const bool withShift =
+                shiftHeld_ || key.states().test(KeyState::Shift);
+            if (withShift) {
+                ++forwardedShiftLefts_;
+            }
+            if (cursor_ > 0) {
+                --cursor_;
+                if (!withShift) {
+                    anchor_ = cursor_;
+                }
+            }
+            scheduleSurroundingUpdate();
+        } else if (sym == FcitxKey_Return || sym == FcitxKey_KP_Enter) {
+            insertTextNow("\n");
+        }
+    }
+
+    void pushSurroundingNow() {
+        surroundingText().setText(buffer_, static_cast<unsigned int>(cursor_),
+                                  static_cast<unsigned int>(anchor_));
+        updateSurroundingText();
+    }
+
+    void scheduleSurroundingUpdate() {
+        if (!opts_.sendSurroundingUpdates) {
+            return;
+        }
+        if (opts_.surroundingLagUsec == 0) {
+            pushSurroundingNow();
+            return;
+        }
+        const std::string snapText = buffer_;
+        const size_t snapCursor = cursor_;
+        const size_t snapAnchor = anchor_;
+        surroundingTimer_ = instance_->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + opts_.surroundingLagUsec, 0,
+            [this, snapText, snapCursor, snapAnchor](EventSourceTime *,
+                                                     uint64_t) {
+                surroundingText().setText(
+                    snapText, static_cast<unsigned int>(snapCursor),
+                    static_cast<unsigned int>(snapAnchor));
+                updateSurroundingText();
+                return false;
+            });
+    }
+
+    Instance *instance_;
+    Options opts_;
+    std::string buffer_;
+    size_t cursor_ = 0;
+    size_t anchor_ = 0;
+    bool shiftHeld_ = false;
+    size_t commitOverwrites_ = 0;
+    size_t forwardedBackspaces_ = 0;
+    size_t forwardedShiftLefts_ = 0;
+    size_t deleteSurroundingCount_ = 0;
+    size_t commitsAfterFocusLoss_ = 0;
+    size_t keysAfterFocusLoss_ = 0;
+    bool hasPendingCommit_ = false;
+    std::string pendingCommit_;
+    bool hasPendingDelete_ = false;
+    int pendingDeleteOffset_ = 0;
+    unsigned int pendingDeleteSize_ = 0;
+    std::unique_ptr<EventSourceTime> doneTimer_;
+    std::unique_ptr<EventSourceTime> surroundingTimer_;
+    std::vector<std::unique_ptr<EventSourceTime>> forwardTimers_;
+    std::function<void(const std::string &)> onCommit_;
+};
+
+struct AsyncStepRunner {
+    struct Step {
+        uint64_t delayUsec;
+        std::function<void()> action;
+    };
+
+    Instance *instance;
+    std::deque<Step> steps;
+    std::unique_ptr<EventSourceTime> timer;
+
+    void add(uint64_t delayUsec, std::function<void()> action) {
+        steps.push_back(Step{delayUsec, std::move(action)});
+    }
+
+    void start() { scheduleNext(); }
+
+    void scheduleNext() {
+        if (steps.empty()) {
+            instance->eventDispatcher().detach();
+            instance->exit();
+            return;
+        }
+        auto next = std::move(steps.front());
+        steps.pop_front();
+        timer = instance->eventLoop().addTimeEvent(
+            CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + next.delayUsec, 0,
+            [this, action = std::move(next.action)](EventSourceTime *,
+                                                    uint64_t) {
+                action();
+                scheduleNext();
+                return false;
+            });
+    }
+};
+
+void testDirectCommitCorrectionDelay(Instance *instance,
+                                     std::shared_ptr<AsyncStepRunner> &runner) {
+    instance->eventDispatcher().schedule([instance, &runner]() {
         auto *unikey = instance->addonManager().addon("unikey", true);
         FCITX_ASSERT(unikey);
         auto *testfrontend = instance->addonManager().addon("testfrontend");
@@ -2117,54 +2560,562 @@ void testDirectCommitCorrectionDelay(
         config.setValueByPath("InputMethod", "Telex");
         config.setValueByPath("OutputCharset", "XUTF8");
         config.setValueByPath("Macro", "False");
+        config.setValueByPath("SpellCheck", "True");
+        config.setValueByPath("AutoNonVnRestore", "True");
         unikey->setConfig(config);
 
-        // Browser corrections first commit a temporary space to clear the
-        // inline completion selection. The replacement is intentionally delayed
-        // until forwarded deletion has had time to reach the client. This
-        // ordering is what prevents Chrome from keeping the old "a" and
-        // producing "aâ".
-        for (int round = 0; round < 2; ++round) {
-            testfrontend->call<ITestFrontend::pushCommitExpectation>("a");
-            testfrontend->call<ITestFrontend::pushCommitExpectation>(" ");
-            testfrontend->call<ITestFrontend::pushCommitExpectation>("â");
-            for (const char *key : {"a", "a"}) {
-                testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(key),
-                                                            false);
-            }
-            if (round == 0) {
-                // Browser autocomplete may reset the input context while the
-                // correction is pending. The replacement must be finished
-                // rather than dropped, otherwise typed characters disappear.
-                ic->reset();
-            }
-        }
-
-        // A multi-character correction must not swallow keys typed while the
-        // browser cleanup is still pending: the queued word-break key is
-        // replayed after the replacement and remains in order.
-        ic->reset();
-        for (const char *expect : {"h", "o", "a", " ", "óa", " "}) {
+        // Multi-character browser correction with a queued word-break key must
+        // coalesce the replacement and trailing space into a single commit so
+        // Wayland text-input-v3 / Mutter cannot overwrite "óa" with " ".
+        for (const char *expect : {"h", "o", "a", " ", "óa "}) {
             testfrontend->call<ITestFrontend::pushCommitExpectation>(expect);
         }
         for (const char *key : {"h", "o", "a", "s", "space"}) {
             testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(key), false);
         }
+        // Spurious client reset mid-correction must NOT rush or drop it.
+        ic->reset();
 
-        // Keep the loop alive with a post event and stop it after the two
-        // delayed correction phases have had enough wall-clock time. Unlike a
-        // one-shot timer, this also guarantees the test process can exit even
-        // if a regression prevents the correction timer from firing.
-        const auto start = now(CLOCK_MONOTONIC);
-        exitWatcher = instance->eventLoop().addPostEvent(
-            [instance, start](EventSource *) {
-                if (now(CLOCK_MONOTONIC) - start < 260000) {
-                    return true;
+        runner = std::make_shared<AsyncStepRunner>();
+        runner->instance = instance;
+
+        // Shared storage for simulated ICs kept alive across async steps.
+        auto mutterIc = std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto gtkIc = std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto brokenIc = std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto shiftIc = std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto focusIc = std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto gnomeShellIc =
+            std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto termIc = std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+
+        const std::string problemTelex =
+            "dduowcj lieen ddooir hoawcj chuwx vowis daaus vuwaf naxy hoas maf "
+            "caau treen ddang looix gox ddos ";
+        const std::string problemExpected =
+            "được liên đổi hoặc chữ với dấu vừa nãy hóa mà câu trên đang lỗi "
+            "gõ đó ";
+
+        auto enqueueTyping =
+            [&runner](
+                std::shared_ptr<std::unique_ptr<SimulatedClientIC>> icHolder,
+                const std::string &keys, uint64_t intervalUsec,
+                bool resetOnDiacritic = false) {
+                for (size_t i = 0; i < keys.size(); ++i) {
+                    char c = keys[i];
+                    runner->add(i == 0 ? 1000 : intervalUsec,
+                                [icHolder, c, resetOnDiacritic]() {
+                                    (*icHolder)->sendCharKey(c, true);
+                                    if (resetOnDiacritic &&
+                                        (c == 's' || c == 'f' || c == 'r' ||
+                                         c == 'x' || c == 'j' || c == 'w' ||
+                                         c == 'd' || c == 'e' || c == 'a')) {
+                                        (*icHolder)->reset();
+                                    }
+                                });
                 }
-                instance->eventDispatcher().detach();
-                instance->exit();
-                return false;
-            });
+            };
+
+        // 1A. GNOME Wayland Mutter text-input-v3 (frontend="ibus") with
+        // SurroundingText mode (default): zero BackSpace, zero commit
+        // overwrites, instant atomic replacement + fast bursts + mid-word
+        // reset.
+        runner->add(140000, [instance, unikey, mutterIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("Macro", "True");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "ibus";
+            opts.programName = "google-chrome";
+            opts.advertiseSurrounding = true;
+            opts.sendSurroundingUpdates = true;
+            opts.deferDone = true;
+            opts.surroundingLagUsec = 3000;
+            *mutterIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*mutterIc)->focusIn();
+            instance->setCurrentInputMethod(mutterIc->get(), "unikey", false);
+        });
+        // Normal typing speed with surrounding lag + spurious resets.
+        enqueueTyping(mutterIc, problemTelex, 12000, /*resetOnDiacritic=*/true);
+        // Ultra-fast burst typing (2ms/key — triggers WaitSurrounding +
+        // coalesced flushWithLeadingDelete) + Shift uppercase!
+        enqueueTyping(mutterIc, "Hoas Hocj DDuowcj Treen ", 2000, true);
+        runner->add(100000, [mutterIc, problemExpected]() {
+            const std::string expected = problemExpected + "Hóa Học Được Trên ";
+            FCITX_ASSERT((*mutterIc)->buffer() == expected)
+                << "Mutter SurroundingText got: [" << (*mutterIc)->buffer()
+                << "] expected: [" << expected << "]";
+            FCITX_ASSERT((*mutterIc)->commitOverwrites() == 0)
+                << "Mutter commit_string overwrites: "
+                << (*mutterIc)->commitOverwrites();
+            FCITX_ASSERT((*mutterIc)->forwardedBackspaces() == 0)
+                << "Expected atomic deleteSurroundingText, got BackSpaces: "
+                << (*mutterIc)->forwardedBackspaces();
+            FCITX_ASSERT((*mutterIc)->deleteSurroundingCount() > 0);
+        });
+
+        // 1B. Mutter text-input-v3 in ForwardKeyEventI mode with 0ms burst
+        // typing and mid-correction Reset: must coalesce commits so Mutter
+        // NEVER overwrites a replacement with the next character/space!
+        runner->add(5000, [unikey, mutterIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "ForwardKeyEvent I (BackSpace)");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("Macro", "True");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+            (*mutterIc)->clearBuffer();
+        });
+        enqueueTyping(mutterIc, problemTelex, 1000, /*resetOnDiacritic=*/true);
+        runner->add(150000, [mutterIc, problemExpected]() {
+            FCITX_ASSERT((*mutterIc)->buffer() == problemExpected)
+                << "Mutter ForwardKeyEventI got: [" << (*mutterIc)->buffer()
+                << "] expected: [" << problemExpected << "]";
+            FCITX_ASSERT((*mutterIc)->commitOverwrites() == 0)
+                << "Mutter ForwardKeyEventI commit overwrites: "
+                << (*mutterIc)->commitOverwrites();
+        });
+
+        // 1C. External cursor move (mouse click without Reset in Wayland
+        // direct-commit mode): typing "s" after moving caret must NOT edit old
+        // word.
+        runner->add(5000, [unikey, mutterIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            unikey->setConfig(cfg);
+            (*mutterIc)->clearBuffer();
+            (*mutterIc)->sendCharKey('h', true);
+            (*mutterIc)->sendCharKey('o', true);
+            (*mutterIc)->sendCharKey('a', true);
+        });
+        runner->add(230000, [mutterIc]() {
+            (*mutterIc)->moveCaretExternally("hello ", 6);
+            (*mutterIc)->sendCharKey('s', true);
+        });
+        runner->add(20000, [mutterIc]() {
+            FCITX_ASSERT((*mutterIc)->buffer() == "hello s")
+                << "Mouse caret move got: [" << (*mutterIc)->buffer() << "]";
+            (*mutterIc)->focusOut();
+            mutterIc->reset();
+        });
+
+        // 2. Chrome GTK3 / XWayland simulator (NO surrounding text, sync
+        // commit + 5ms async BackSpace queue modeling fcitx5-gtk#46, Omnibox
+        // inline autocomplete, and Reset -> FocusOut -> FocusIn bounce!).
+        runner->add(5000, [instance, unikey, gtkIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("Macro", "True");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "dbus";
+            opts.programName = "google-chrome";
+            opts.advertiseSurrounding = true;
+            opts.sendSurroundingUpdates = false;
+            opts.deferDone = false;
+            opts.inlineAutocompleteA = true;
+            opts.forwardKeyDelayUsec = 5000;
+            *gtkIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*gtkIc)->focusIn();
+            instance->setCurrentInputMethod(gtkIc->get(), "unikey", false);
+            // 2A. Omnibox inline autocomplete: "a" -> "a[mazon.com]", second
+            // "a" must replace both "a" and "[mazon.com]" with "â"!
+            (*gtkIc)->sendCharKey('a', true);
+        });
+        runner->add(20000, [gtkIc]() { (*gtkIc)->sendCharKey('a', true); });
+        runner->add(100000, [gtkIc]() {
+            FCITX_ASSERT((*gtkIc)->buffer() == "â")
+                << "Chrome GTK Omnibox autocomplete got: ["
+                << (*gtkIc)->buffer() << "]";
+            // End the word from 2A before starting 2B cleanly.
+            (*gtkIc)->focusOut();
+            (*gtkIc)->focusIn();
+            // 2B. Mid-correction Reset + FocusOut + FocusIn bounce (exact
+            // Chromium InputMethodContextImplGtk::Reset() behavior!).
+            (*gtkIc)->clearBuffer();
+            (*gtkIc)->sendCharKey('h', true);
+            (*gtkIc)->sendCharKey('o', true);
+            (*gtkIc)->sendCharKey('a', true);
+            (*gtkIc)->sendCharKey('s', true);
+            // Simulate Chromium GTK Reset bounce during pending correction!
+            (*gtkIc)->reset();
+            (*gtkIc)->focusOut();
+            (*gtkIc)->focusIn();
+            (*gtkIc)->sendCharKey(' ', true);
+            (*gtkIc)->sendCharKey('m', true);
+            (*gtkIc)->sendCharKey('a', true);
+            (*gtkIc)->sendCharKey('f', true);
+            (*gtkIc)->sendCharKey(' ', true);
+        });
+        runner->add(120000, [gtkIc]() {
+            FCITX_ASSERT((*gtkIc)->buffer() == "hóa mà ")
+                << "Chrome GTK Reset bounce got: [" << (*gtkIc)->buffer()
+                << "]";
+            (*gtkIc)->clearBuffer();
+        });
+        // 2C. Full problem Vietnamese paragraph + uppercase Shift + queued
+        // BackSpace + Enter between words on Chrome GTK3 async key queue!
+        enqueueTyping(gtkIc, problemTelex, 2000, false);
+        runner->add(120000, [gtkIc]() {
+            // Test queued BackSpace inside a pending correction: "hoas" + BS +
+            // "i " -> "hói "
+            (*gtkIc)->sendCharKey('h', true);
+            (*gtkIc)->sendCharKey('o', true);
+            (*gtkIc)->sendCharKey('a', true);
+            (*gtkIc)->sendCharKey('s', true);
+            (*gtkIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*gtkIc)->sendCharKey('i', true);
+            (*gtkIc)->sendCharKey(' ', true);
+            // Test Enter between two words in a single burst: "hoas\nmaf"
+            (*gtkIc)->sendCharKey('h', true);
+            (*gtkIc)->sendCharKey('o', true);
+            (*gtkIc)->sendCharKey('a', true);
+            (*gtkIc)->sendCharKey('s', true);
+            (*gtkIc)->sendSpecialKey(FcitxKey_Return, 36, true);
+            (*gtkIc)->sendCharKey('m', true);
+            (*gtkIc)->sendCharKey('a', true);
+            (*gtkIc)->sendCharKey('f', true);
+        });
+        runner->add(150000, [gtkIc, problemExpected]() {
+            const std::string expected = problemExpected + "hói hóa\nmà";
+            FCITX_ASSERT((*gtkIc)->buffer() == expected)
+                << "Chrome GTK full paragraph got: [" << (*gtkIc)->buffer()
+                << "] expected: [" << expected << "]";
+            (*gtkIc)->focusOut();
+            gtkIc->reset();
+        });
+
+        // 3. Runtime self-verification against a client that sends valid
+        // surroundingText yet silently ignores deleteSurroundingText!
+        runner->add(5000, [instance, unikey, brokenIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "ibus";
+            opts.programName = "broken-client";
+            opts.advertiseSurrounding = true;
+            opts.sendSurroundingUpdates = true;
+            opts.ignoreDeleteSurrounding = true;
+            opts.deferDone = false;
+            opts.forwardKeyDelayUsec = 5000;
+            *brokenIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*brokenIc)->focusIn();
+            instance->setCurrentInputMethod(brokenIc->get(), "unikey", false);
+            (*brokenIc)->sendCharKey('a', true);
+            (*brokenIc)->sendCharKey('a', true);
+            (*brokenIc)->sendCharKey(' ', true);
+        });
+        runner->add(30000, [brokenIc]() {
+            // First word detected that deleteSurroundingText was ignored.
+            FCITX_ASSERT((*brokenIc)->buffer() == "aâ ")
+                << "Broken client first word: [" << (*brokenIc)->buffer()
+                << "]";
+            // Subsequent words must automatically fall back to BackSpace and
+            // come out completely correct!
+            for (char c : std::string("hoas dduowcj treen ")) {
+                (*brokenIc)->sendCharKey(c, true);
+            }
+        });
+        runner->add(140000, [brokenIc]() {
+            FCITX_ASSERT((*brokenIc)->buffer() == "aâ hóa được trên ")
+                << "Broken client fallback got: [" << (*brokenIc)->buffer()
+                << "]";
+            (*brokenIc)->focusOut();
+            brokenIc->reset();
+        });
+
+        // 4. ForwardKeyEventII (Shift+Left) in browser: must NOT be overridden
+        // by browserCleanup_ and must clean up leftover selection when queued
+        // BackSpace erases pendingCommit_ completely.
+        runner->add(5000, [instance, unikey, shiftIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "ForwardKeyEvent II (Shift+Left)");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "dbus";
+            opts.programName = "google-chrome";
+            opts.advertiseSurrounding = false;
+            opts.sendSurroundingUpdates = false;
+            opts.deferDone = false;
+            opts.forwardKeyDelayUsec = 5000;
+            *shiftIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*shiftIc)->focusIn();
+            instance->setCurrentInputMethod(shiftIc->get(), "unikey", false);
+            for (char c : std::string("hoas dduowcj ")) {
+                (*shiftIc)->sendCharKey(c, true);
+            }
+        });
+        runner->add(140000, [shiftIc]() {
+            FCITX_ASSERT((*shiftIc)->buffer() == "hóa được ")
+                << "ForwardKeyEventII got: [" << (*shiftIc)->buffer() << "]";
+            FCITX_ASSERT((*shiftIc)->forwardedShiftLefts() > 0);
+            // Queued BackSpace erasing pending "â" must delete selected "a".
+            (*shiftIc)->clearBuffer();
+            (*shiftIc)->sendCharKey('a', true);
+            (*shiftIc)->sendCharKey('a', true);
+            (*shiftIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+        });
+        runner->add(120000, [shiftIc]() {
+            FCITX_ASSERT((*shiftIc)->buffer().empty())
+                << "ForwardKeyEventII empty-commit cleanup got: ["
+                << (*shiftIc)->buffer() << "]";
+            (*shiftIc)->focusOut();
+            shiftIc->reset();
+        });
+
+        // 5. Real FocusOut without FocusIn mid-correction: must abort cleanly
+        // without injecting BackSpaces or commits after focus is lost.
+        runner->add(5000, [instance, unikey, focusIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "ForwardKeyEvent I (BackSpace)");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "dbus";
+            opts.programName = "testapp";
+            opts.advertiseSurrounding = false;
+            opts.sendSurroundingUpdates = false;
+            opts.deferDone = false;
+            opts.forwardKeyDelayUsec = 5000;
+            *focusIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*focusIc)->focusIn();
+            instance->setCurrentInputMethod(focusIc->get(), "unikey", false);
+            (*focusIc)->sendCharKey('a', true);
+            (*focusIc)->sendCharKey('a', true);
+            (*focusIc)->sendCharKey('b', true);
+            (*focusIc)->focusOut();
+        });
+        runner->add(120000, [focusIc]() {
+            FCITX_ASSERT((*focusIc)->commitsAfterFocusLoss() == 0)
+                << "Leaked commits after real FocusOut: "
+                << (*focusIc)->commitsAfterFocusLoss();
+            FCITX_ASSERT((*focusIc)->keysAfterFocusLoss() == 0)
+                << "Leaked keys after real FocusOut: "
+                << (*focusIc)->keysAfterFocusLoss();
+            FCITX_ASSERT((*focusIc)->buffer() == "a")
+                << "Unexpected buffer after real FocusOut: ["
+                << (*focusIc)->buffer() << "]";
+            focusIc->reset();
+        });
+
+        // 6. Shared GNOME Shell IC ("gnome-shell"): window switching must reset
+        // per-app surrounding-delete fallback, Wayland Omnibox selection must
+        // clean up autocomplete even without CapabilityFlag::Url, plus
+        // multi-BackSpace, tone-shifting BackSpace, AutoNonVnRestore, and VNI.
+        runner->add(5000, [instance, unikey, gnomeShellIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "ibus";
+            opts.programName = "gnome-shell";
+            opts.advertiseSurrounding = true;
+            opts.sendSurroundingUpdates = true;
+            opts.ignoreDeleteSurrounding = true;
+            opts.deferDone = true;
+            opts.surroundingLagUsec = 2000;
+            opts.forwardKeyDelayUsec = 5000;
+            *gnomeShellIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*gnomeShellIc)->focusIn();
+            instance->setCurrentInputMethod(gnomeShellIc->get(), "unikey",
+                                            false);
+        });
+        // 6A. Broken window sends surrounding text yet ignores
+        // deleteSurroundingText -> self-verification detects it.
+        enqueueTyping(gnomeShellIc, "aa ", 10000, false);
+        runner->add(40000, [gnomeShellIc]() {
+            FCITX_ASSERT((*gnomeShellIc)->buffer() == "aâ ")
+                << "GNOME Shell window 1 got: [" << (*gnomeShellIc)->buffer()
+                << "]";
+            // 6B. Switch to working Wayland window on the same gnome-shell IC.
+            (*gnomeShellIc)->focusOut();
+            (*gnomeShellIc)->setIgnoreDeleteSurrounding(false);
+            (*gnomeShellIc)->clearBuffer();
+            (*gnomeShellIc)->focusIn();
+        });
+        enqueueTyping(gnomeShellIc, "hoas dduowcj ", 10000, false);
+        runner->add(60000, [gnomeShellIc]() {
+            FCITX_ASSERT((*gnomeShellIc)->buffer() == "hóa được ")
+                << "GNOME Shell window 2 got: [" << (*gnomeShellIc)->buffer()
+                << "]";
+            FCITX_ASSERT((*gnomeShellIc)->forwardedBackspaces() == 0)
+                << "Window 2 should regain atomic SurroundingText, got BS: "
+                << (*gnomeShellIc)->forwardedBackspaces();
+            FCITX_ASSERT((*gnomeShellIc)->deleteSurroundingCount() > 0);
+            FCITX_ASSERT((*gnomeShellIc)->commitOverwrites() == 0);
+            // 6C. Wayland Omnibox inline autocomplete (cursor != anchor) on
+            // gnome-shell IC without CapabilityFlag::Url.
+            (*gnomeShellIc)->focusOut();
+            (*gnomeShellIc)->setInlineAutocompleteA(true);
+            (*gnomeShellIc)->clearBuffer();
+            (*gnomeShellIc)->focusIn();
+            (*gnomeShellIc)->sendCharKey('a', true);
+        });
+        runner->add(20000, [gnomeShellIc]() {
+            (*gnomeShellIc)->sendCharKey('a', true);
+        });
+        runner->add(100000, [gnomeShellIc, unikey]() {
+            FCITX_ASSERT((*gnomeShellIc)->buffer() == "â")
+                << "GNOME Shell Wayland Omnibox got: ["
+                << (*gnomeShellIc)->buffer() << "]";
+            (*gnomeShellIc)->focusOut();
+            (*gnomeShellIc)->setInlineAutocompleteA(false);
+            (*gnomeShellIc)->clearBuffer();
+            (*gnomeShellIc)->focusIn();
+
+            // 6D. Multi-BackSpace erasing past replayBatch_ into keptPrefix_
+            // during WaitSurrounding ("hoas" + BS x 3 -> "").
+            (*gnomeShellIc)->sendCharKey('h', true);
+            (*gnomeShellIc)->sendCharKey('o', true);
+            (*gnomeShellIc)->sendCharKey('a', true);
+            (*gnomeShellIc)->sendCharKey('s', true);
+            (*gnomeShellIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*gnomeShellIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (*gnomeShellIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+            (void)unikey;
+        });
+        runner->add(80000, [gnomeShellIc, unikey]() {
+            FCITX_ASSERT((*gnomeShellIc)->buffer().empty())
+                << "Multi-BS into keptPrefix got: ["
+                << (*gnomeShellIc)->buffer() << "]";
+            // Tone-shifting BackSpace ("hoàn" + BS -> "hòa" when
+            // ModernStyle=False), plus AutoNonVnRestore ("fix ", "word ",
+            // "case\n").
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("ModernStyle", "False");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+        });
+        enqueueTyping(gnomeShellIc, "hoanf", 10000, false);
+        runner->add(20000, [gnomeShellIc]() {
+            FCITX_ASSERT((*gnomeShellIc)->buffer() == "hoàn")
+                << "hoàn got: [" << (*gnomeShellIc)->buffer() << "]";
+            (*gnomeShellIc)->sendSpecialKey(FcitxKey_BackSpace, 22, true);
+        });
+        runner->add(30000, [gnomeShellIc]() {
+            FCITX_ASSERT((*gnomeShellIc)->buffer() == "hòa")
+                << "Tone-shifting BS got: [" << (*gnomeShellIc)->buffer()
+                << "]";
+            (*gnomeShellIc)->sendCharKey(' ', true);
+        });
+        enqueueTyping(gnomeShellIc, "fix word case", 8000, false);
+        runner->add(20000, [gnomeShellIc]() {
+            (*gnomeShellIc)->sendSpecialKey(FcitxKey_Return, 36, true);
+        });
+        runner->add(40000, [gnomeShellIc, unikey]() {
+            FCITX_ASSERT((*gnomeShellIc)->buffer() == "hòa fix word case\n")
+                << "AutoNonVnRestore direct-commit got: ["
+                << (*gnomeShellIc)->buffer() << "]";
+            // VNI direct-commit test.
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "VNI");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("ModernStyle", "False");
+            unikey->setConfig(cfg);
+            (*gnomeShellIc)->clearBuffer();
+        });
+        enqueueTyping(gnomeShellIc, "hoa1 d9uo7c5 ", 8000, false);
+        runner->add(50000, [gnomeShellIc]() {
+            FCITX_ASSERT((*gnomeShellIc)->buffer() == "hóa được ")
+                << "VNI direct-commit got: [" << (*gnomeShellIc)->buffer()
+                << "]";
+            FCITX_ASSERT((*gnomeShellIc)->commitOverwrites() == 0);
+            (*gnomeShellIc)->focusOut();
+            gnomeShellIc->reset();
+        });
+
+        // 7. Terminal on Mutter (SmartInputMode -> ForwardAsCommit): 1ms burst
+        // typing must produce 0 commit overwrites, and /slash + sudo password
+        // protection must work in order.
+        runner->add(5000, [instance, unikey, termIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("SmartInputMode", "True");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "ibus";
+            opts.programName = "gnome-terminal";
+            opts.advertiseSurrounding = false;
+            opts.sendSurroundingUpdates = false;
+            opts.deferDone = true;
+            opts.terminal = true;
+            opts.forwardKeyDelayUsec = 0;
+            *termIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*termIc)->focusIn();
+            instance->setCurrentInputMethod(termIc->get(), "unikey", false);
+        });
+        enqueueTyping(termIc, "dduowcj hoas treen ", 1000, false);
+        runner->add(50000, [termIc]() {
+            FCITX_ASSERT((*termIc)->buffer() == "được hóa trên ")
+                << "Terminal Mutter burst got: [" << (*termIc)->buffer() << "]";
+            FCITX_ASSERT((*termIc)->commitOverwrites() == 0)
+                << "Terminal Mutter commit overwrites: "
+                << (*termIc)->commitOverwrites();
+            (*termIc)->clearBuffer();
+            // /slash command protection: "/hoas\n" stays literal "/hoas\n".
+            for (char c : std::string("/hoas")) {
+                (*termIc)->sendCharKey(c, true);
+            }
+            (*termIc)->sendSpecialKey(FcitxKey_Return, 36, true);
+            // sudo password protection: "sudo ls\n" enters secure mode so
+            // "hoas\n" stays literal "hoas\n".
+            for (char c : std::string("sudo ls")) {
+                (*termIc)->sendCharKey(c, true);
+            }
+            (*termIc)->sendSpecialKey(FcitxKey_Return, 36, true);
+            for (char c : std::string("hoas")) {
+                (*termIc)->sendCharKey(c, true);
+            }
+            (*termIc)->sendSpecialKey(FcitxKey_Return, 36, true);
+        });
+        runner->add(60000, [termIc]() {
+            FCITX_ASSERT((*termIc)->buffer() == "/hoas\nsudo ls\nhoas\n")
+                << "Terminal slash/sudo protection got: ["
+                << (*termIc)->buffer() << "]";
+            (*termIc)->focusOut();
+            termIc->reset();
+        });
+
+        runner->start();
     });
 }
 
@@ -2273,12 +3224,12 @@ int main() {
     Instance instance(FCITX_ARRAY_SIZE(argv), argv);
     instance.addonManager().registerDefaultLoader(nullptr);
     setup(&instance);
-    std::unique_ptr<EventSource> exitWatcher;
+    std::shared_ptr<AsyncStepRunner> runner;
     testBasic(&instance);
     testType(&instance);
     testDirectCommit(&instance);
     testInvalidConsonant(&instance);
-    testDirectCommitCorrectionDelay(&instance, exitWatcher);
+    testDirectCommitCorrectionDelay(&instance, runner);
     instance.exec();
 
     return 0;
