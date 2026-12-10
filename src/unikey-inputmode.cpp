@@ -114,6 +114,22 @@ std::string appModeLabel(int mode) {
 
 } // namespace
 
+bool DirectCommit::browserContext() const {
+    static constexpr const char *browserPrograms[] = {
+        "google-chrome",  "chrome", "chromium", "firefox", "brave",
+        "microsoft-edge", "edge",   "opera",    "vivaldi", "zen",
+        "librewolf",      "arc"};
+    const auto program = lower(ic_->program());
+    for (const auto *browser : browserPrograms) {
+        if (program == browser ||
+            (std::string_view(browser).size() >= 6 &&
+             program.find(browser) != std::string::npos)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool DirectCommit::terminalContext() const {
     if (ic_->capabilityFlags().test(CapabilityFlag::Terminal)) {
         return true;

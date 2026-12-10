@@ -52,6 +52,9 @@ public:
     // Whether this input context belongs to a terminal, including common
     // terminal programs that do not report the terminal input hint.
     bool terminalContext() const;
+    // Whether this input context belongs to a known browser. Browser
+    // compositing and inline completion need selection-based correction.
+    bool browserContext() const;
     // Whether text is committed directly instead of shown as preedit.
     bool enabled() const {
         auto mode = inputMode();
@@ -99,6 +102,7 @@ private:
     void finishPendingNow();
     void continuePending();
     bool canUseSurroundingDelete() const;
+    uint64_t preDeleteDelay() const;
     uint64_t postDeleteDelay(size_t n) const;
     // Commit text held back by BackSpace and replay queued keys.
     void flush();
@@ -115,6 +119,7 @@ private:
     std::string pendingDeleteText_;
     size_t pendingDeleteCount_ = 0;
     int pendingPhase_ = 0;
+    uint64_t lastCommitAt_ = 0;
     bool browserCleanup_ = false;
     bool browserCleanupCommitted_ = false;
     bool waiting_ = false;
