@@ -80,8 +80,9 @@ public:
     void commit(const std::string &text);
     // Forget the current word, the text stays in the client.
     void reset();
-    // Drop delayed replacement text and queued keys when the input context is
-    // reset. Unlike reset(), this is not used after a normal word commit.
+    // Finish delayed replacement before the input context is reset. Browser
+    // autocomplete can reset the context while a correction is pending, and
+    // dropping it makes typed characters disappear.
     void cancelPending();
 
     // Save mode (an index of AppModeNames, or AppModeGlobal to remove the

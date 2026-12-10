@@ -30,11 +30,11 @@
 namespace fcitx {
 
 namespace {
-constexpr uint64_t CommitSettleDelayUsec = 50000;
-constexpr uint64_t ForwardedDeletePreDelayUsec = 30000;
-constexpr uint64_t BrowserCleanupDelayUsec = 80000;
-constexpr uint64_t MinimumPostDeleteDelayUsec = 20000;
-constexpr uint64_t PerBackspaceDelayUsec = 30000;
+constexpr uint64_t CommitSettleDelayUsec = 30000;
+constexpr uint64_t ForwardedDeletePreDelayUsec = 10000;
+constexpr uint64_t BrowserCleanupDelayUsec = 15000;
+constexpr uint64_t MinimumPostDeleteDelayUsec = 10000;
+constexpr uint64_t PerBackspaceDelayUsec = 5000;
 } // namespace
 
 DirectCommit::DirectCommit(UnikeyEngine *engine, InputContext *ic,
@@ -104,17 +104,25 @@ void DirectCommit::reset() {
 }
 
 void DirectCommit::cancelPending() {
-    waiting_ = false;
-    fakeBackspace_ = 0;
-    pendingCommit_.clear();
-    pendingDeleteText_.clear();
-    pendingDeleteCount_ = 0;
-    pendingPhase_ = 0;
-    browserCleanup_ = false;
-    browserCleanupCommitted_ = false;
-    queue_.clear();
-    if (timer_) {
-        timer_->setEnabled(false);
+    // Browser clients may reset the input context while autocomplete state
+    // changes in the middle of a correction. Dropping the pending replacement
+    // then loses letters the user already typed. Finish the correction and
+    // replay keys that arrived before the reset instead; if focus really was
+    // lost, those keys still preceded the reset in input order.
+    if (waiting_) {
+        finishPendingNow();
+    }
+    if (!waiting_) {
+        fakeBackspace_ = 0;
+        pendingCommit_.clear();
+        pendingDeleteText_.clear();
+        pendingDeleteCount_ = 0;
+        pendingPhase_ = 0;
+        browserCleanup_ = false;
+        browserCleanupCommitted_ = false;
+        if (timer_) {
+            timer_->setEnabled(false);
+        }
     }
 }
 
@@ -260,19 +268,13 @@ size_t DirectCommit::performPendingDelete() {
 
     auto mode = inputMode();
     if (browserCleanup_) {
-        // In browsers, prefer explicit surrounding deletion: unlike BackSpace
-        // it cannot consume Chrome's inline completion selection. When the
-        // frontend has no surrounding-text channel, select the temporary
-        // space and outdated text instead so the following commit replaces
-        // them atomically instead of erasing extra characters.
-        if (ic_->capabilityFlags().test(CapabilityFlag::SurroundingText)) {
-            ic_->deleteSurroundingText(-static_cast<int>(count), count);
-        } else {
-            forwardShiftLeft(count);
-            if (pendingCommit_.empty()) {
-                forwardBackspace(1);
-            }
-        }
+        // Chromium exposes surrounding text inconsistently and its delete-
+        // surrounding fallback is not reliable. The temporary space committed
+        // before this phase collapses inline completion, so plain BackSpace
+        // events now remove only our temporary space and outdated text. This
+        // is the browser workaround used by ibus-bamboo; unlike selection-
+        // based deletion it does not depend on selection replacement timing.
+        forwardBackspace(count);
         return count;
     }
     if (mode == InputMode::SurroundingText) {
