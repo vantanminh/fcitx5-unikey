@@ -2118,6 +2118,7 @@ public:
         bool deferDone = true; // Models Mutter zwp_text_input_v3 defer_done
         bool inlineAutocompleteA = false;
         bool terminal = false;
+        bool emptySurroundingHelper = false;
         uint64_t surroundingLagUsec = 0;
         uint64_t forwardKeyDelayUsec = 5000;
     };
@@ -2457,8 +2458,13 @@ private:
     }
 
     void pushSurroundingNow() {
-        surroundingText().setText(buffer_, static_cast<unsigned int>(cursor_),
-                                  static_cast<unsigned int>(anchor_));
+        if (opts_.emptySurroundingHelper) {
+            surroundingText().setText("", 0, 0);
+        } else {
+            surroundingText().setText(buffer_,
+                                      static_cast<unsigned int>(cursor_),
+                                      static_cast<unsigned int>(anchor_));
+        }
         updateSurroundingText();
     }
 
@@ -2470,9 +2476,10 @@ private:
             pushSurroundingNow();
             return;
         }
-        const std::string snapText = buffer_;
-        const size_t snapCursor = cursor_;
-        const size_t snapAnchor = anchor_;
+        const std::string snapText =
+            opts_.emptySurroundingHelper ? std::string() : buffer_;
+        const size_t snapCursor = opts_.emptySurroundingHelper ? 0 : cursor_;
+        const size_t snapAnchor = opts_.emptySurroundingHelper ? 0 : anchor_;
         surroundingTimer_ = instance_->eventLoop().addTimeEvent(
             CLOCK_MONOTONIC, now(CLOCK_MONOTONIC) + opts_.surroundingLagUsec, 0,
             [this, snapText, snapCursor, snapAnchor](EventSourceTime *,
@@ -2592,6 +2599,8 @@ void testDirectCommitCorrectionDelay(Instance *instance,
             std::make_shared<std::unique_ptr<SimulatedClientIC>>();
         auto electronWlIc =
             std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto laggedIc = std::make_shared<std::unique_ptr<SimulatedClientIC>>();
+        auto xtermIc = std::make_shared<std::unique_ptr<SimulatedClientIC>>();
 
         const std::string problemTelex =
             "dduowcj lieen ddooir hoawcj chuwx vowis daaus vuwaf naxy hoas maf "
@@ -3316,6 +3325,87 @@ void testDirectCommitCorrectionDelay(Instance *instance,
                 << (*electronWlIc)->buffer() << "]";
             (*electronWlIc)->focusOut();
             electronWlIc->reset();
+        });
+
+        // 9. Coding CLI regression tests:
+        //    9A. Lagged surrounding text (6ms) where the previous word's
+        //        surrounding update arrives AFTER space is committed (must NOT
+        //        glue the next word onto the previous word and produce "tất
+        //        car", "chừa laij", "vaf", "conf", "laf").
+        //    9B. xterm.js helper <textarea> clearing surroundingText to "" +
+        //        Reset after every commit.
+        const std::string codingCliTelex =
+            "lamf taats car cacs phaanf maf khoong chuawf laij phaanf naof, "
+            "hayx lamf ddaayf ddur ddeens khi hoanf taats taats car vaf "
+            "khoong conf looix hieenr thij treen giao dieenj nuwax, nhows laf "
+            "kieemr tra laij kix nhaats cos theer nhes. ";
+        const std::string codingCliExpected =
+            "làm tất cả các phần mà không chừa lại phần nào, hãy làm đầy đủ "
+            "đến khi hoàn tất tất cả và không còn lỗi hiển thị trên giao diện "
+            "nữa, nhớ là kiểm tra lại kĩ nhất có thể nhé. ";
+
+        runner->add(5000, [instance, unikey, laggedIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "ibus";
+            opts.programName = "gnome-shell";
+            opts.advertiseSurrounding = true;
+            opts.sendSurroundingUpdates = true;
+            opts.deferDone = true;
+            opts.surroundingLagUsec = 6000;
+            opts.forwardKeyDelayUsec = 0;
+            *laggedIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*laggedIc)->focusIn();
+            instance->setCurrentInputMethod(laggedIc->get(), "unikey", false);
+        });
+        enqueueTyping(laggedIc, codingCliTelex, 5000, false);
+        runner->add(120000, [laggedIc, codingCliExpected]() {
+            FCITX_ASSERT((*laggedIc)->buffer() == codingCliExpected)
+                << "Coding CLI lagged surrounding got: ["
+                << (*laggedIc)->buffer() << "] expected: [" << codingCliExpected
+                << "]";
+            FCITX_ASSERT((*laggedIc)->commitOverwrites() == 0);
+            (*laggedIc)->focusOut();
+            laggedIc->reset();
+        });
+
+        runner->add(5000, [instance, unikey, xtermIc]() {
+            RawConfig cfg;
+            cfg.setValueByPath("InputMode", "Surrounding Text");
+            cfg.setValueByPath("InputMethod", "Telex");
+            cfg.setValueByPath("OutputCharset", "XUTF8");
+            cfg.setValueByPath("SpellCheck", "True");
+            cfg.setValueByPath("AutoNonVnRestore", "True");
+            unikey->setConfig(cfg);
+
+            SimulatedClientIC::Options opts;
+            opts.frontendName = "ibus";
+            opts.programName = "gnome-shell";
+            opts.advertiseSurrounding = true;
+            opts.sendSurroundingUpdates = true;
+            opts.emptySurroundingHelper = true;
+            opts.deferDone = false;
+            opts.surroundingLagUsec = 0;
+            opts.forwardKeyDelayUsec = 5000;
+            *xtermIc = std::make_unique<SimulatedClientIC>(instance, opts);
+            (*xtermIc)->focusIn();
+            instance->setCurrentInputMethod(xtermIc->get(), "unikey", false);
+        });
+        enqueueTyping(xtermIc, "taats car vaf khoong conf laf laij ", 10000,
+                      /*resetOnDiacritic=*/true);
+        runner->add(120000, [xtermIc]() {
+            FCITX_ASSERT((*xtermIc)->buffer() == "tất cả và không còn là lại ")
+                << "xterm.js empty-textarea got: [" << (*xtermIc)->buffer()
+                << "]";
+            (*xtermIc)->focusOut();
+            xtermIc->reset();
         });
 
         runner->start();

@@ -203,6 +203,7 @@ private:
     bool selectionDeletePending_ = false;
     bool pendingResetOnFocusOut_ = false;
     bool verifyFocusBounceSurrounding_ = false;
+    bool surroundingMatchedCurrentWord_ = false;
     bool waiting_ = false;
     int fakeBackspace_ = 0;
     struct QueuedKey {

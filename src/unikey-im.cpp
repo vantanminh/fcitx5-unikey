@@ -433,19 +433,24 @@ public:
         }
         const std::string_view wordPart(committed.data(), committed.size() - 1);
         if (wordPart.empty()) {
-            if (!recentWord_.empty() && recentSepCount_ < 8) {
+            if (recentSepCount_ < 8) {
                 ++recentSepCount_;
             }
             return;
         }
         size_t charCount = 0;
+        bool validWord = true;
         for (uint32_t unicode : utf8::MakeUTF8CharRange(wordPart)) {
             if (!isVnChar(unicode) || ++charCount > MAX_LENGTH_VNWORD) {
-                clearRecentWord();
-                return;
+                validWord = false;
+                break;
             }
         }
-        recentWord_.assign(wordPart);
+        if (validWord) {
+            recentWord_.assign(wordPart);
+        } else {
+            recentWord_.clear();
+        }
         recentSepCount_ = 1;
     }
 
@@ -459,6 +464,16 @@ public:
         }
         if (sym <= FcitxKey_space || sym > FcitxKey_asciitilde ||
             isWordBreakSym(static_cast<unsigned char>(sym))) {
+            return;
+        }
+
+        // If we just committed a word-break separator (e.g. space) and the user
+        // has NOT backspaced over it or moved the caret, we are starting a
+        // fresh word. Do NOT read surroundingText, because a lagged update from
+        // the previous word (before the space) would glue the new word onto it
+        // and disable Vietnamese tone/diacritic conversion!
+        if (recentSepCount_ > 0) {
+            clearRecentWord();
             return;
         }
 

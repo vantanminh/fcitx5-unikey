@@ -245,6 +245,7 @@ void DirectCommit::commit(const std::string &text) {
     }
     update(text);
     committedStr_.clear();
+    surroundingMatchedCurrentWord_ = false;
     firstCorrectionInWord_ = true;
 }
 
@@ -254,6 +255,7 @@ void DirectCommit::reset() {
     }
     focusOutTimer_.reset();
     verifyFocusBounceSurrounding_ = false;
+    surroundingMatchedCurrentWord_ = false;
     committedStr_.clear();
     firstCorrectionInWord_ = true;
     verifySurroundingPending_ = false;
@@ -263,6 +265,7 @@ void DirectCommit::reset() {
 
 void DirectCommit::syncCommitted(const std::string &text) {
     committedStr_ = text;
+    surroundingMatchedCurrentWord_ = false;
     firstCorrectionInWord_ = true;
 }
 
@@ -310,11 +313,9 @@ void DirectCommit::onSurroundingTextUpdated() {
     }
     hasVerifiedSurroundingText_ = true;
 
-    // Self-verify that a previous deleteSurroundingText actually removed the
-    // old text rather than being ignored by a client that advertises
-    // SurroundingText without implementing deletion.
-    if (verifySurroundingPending_ &&
-        surrounding.cursor() == surrounding.anchor()) {
+    std::string_view beforeCursor;
+    bool hasValidBeforeCursor = false;
+    {
         const auto &text = surrounding.text();
         const auto length = utf8::lengthValidated(text);
         const auto cursor = surrounding.cursor();
@@ -322,23 +323,38 @@ void DirectCommit::onSurroundingTextUpdated() {
             const auto cursorBytes =
                 utf8::ncharByteLength(text.begin(), cursor);
             if (cursorBytes >= 0) {
-                const std::string_view beforeCursor(
+                beforeCursor = std::string_view(
                     text.data(), static_cast<size_t>(cursorBytes));
-                if (!verifyBadSuffix_.empty() &&
-                    beforeCursor.size() >= verifyBadSuffix_.size() &&
-                    beforeCursor.ends_with(verifyBadSuffix_)) {
-                    surroundingDeleteUnsupported_ = true;
-                    verifySurroundingPending_ = false;
-                    verifyGoodSuffix_.clear();
-                    verifyBadSuffix_.clear();
-                } else if (!verifyGoodSuffix_.empty() &&
-                           beforeCursor.size() >= verifyGoodSuffix_.size() &&
-                           beforeCursor.ends_with(verifyGoodSuffix_)) {
-                    verifySurroundingPending_ = false;
-                    verifyGoodSuffix_.clear();
-                    verifyBadSuffix_.clear();
-                }
+                hasValidBeforeCursor = true;
             }
+        }
+    }
+
+    if (hasValidBeforeCursor && !committedStr_.empty() &&
+        surrounding.cursor() == surrounding.anchor() &&
+        beforeCursor.size() >= committedStr_.size() &&
+        beforeCursor.ends_with(committedStr_)) {
+        surroundingMatchedCurrentWord_ = true;
+    }
+
+    // Self-verify that a previous deleteSurroundingText actually removed the
+    // old text rather than being ignored by a client that advertises
+    // SurroundingText without implementing deletion.
+    if (verifySurroundingPending_ && hasValidBeforeCursor &&
+        surrounding.cursor() == surrounding.anchor()) {
+        if (!verifyBadSuffix_.empty() &&
+            beforeCursor.size() >= verifyBadSuffix_.size() &&
+            beforeCursor.ends_with(verifyBadSuffix_)) {
+            surroundingDeleteUnsupported_ = true;
+            verifySurroundingPending_ = false;
+            verifyGoodSuffix_.clear();
+            verifyBadSuffix_.clear();
+        } else if (!verifyGoodSuffix_.empty() &&
+                   beforeCursor.size() >= verifyGoodSuffix_.size() &&
+                   beforeCursor.ends_with(verifyGoodSuffix_)) {
+            verifySurroundingPending_ = false;
+            verifyGoodSuffix_.clear();
+            verifyBadSuffix_.clear();
         }
     }
 
@@ -365,24 +381,17 @@ void DirectCommit::onSurroundingTextUpdated() {
     // matches our active word; if the user switched windows, reset now.
     if (verifyFocusBounceSurrounding_) {
         verifyFocusBounceSurrounding_ = false;
-        if (!waiting_ && !replaying_ && !committedStr_.empty()) {
-            const auto &text = surrounding.text();
-            const auto length = utf8::lengthValidated(text);
-            const auto cursor = surrounding.cursor();
-            if (length != utf8::INVALID_LENGTH && cursor <= length) {
-                const auto cursorBytes =
-                    utf8::ncharByteLength(text.begin(), cursor);
-                if (cursorBytes >= 0) {
-                    const std::string_view beforeCursor(
-                        text.data(), static_cast<size_t>(cursorBytes));
-                    const bool matches =
-                        surrounding.cursor() == surrounding.anchor() &&
-                        matchesCommittedOrPrefix(beforeCursor, committedStr_);
-                    if (!matches && resetState_) {
-                        resetState_();
-                        return;
-                    }
-                }
+        if (!waiting_ && !replaying_ && !committedStr_.empty() &&
+            hasValidBeforeCursor) {
+            const bool emptyHelperTextarea =
+                beforeCursor.empty() && !surroundingMatchedCurrentWord_;
+            const bool matches =
+                emptyHelperTextarea ||
+                (surrounding.cursor() == surrounding.anchor() &&
+                 matchesCommittedOrPrefix(beforeCursor, committedStr_));
+            if (!matches && resetState_) {
+                resetState_();
+                return;
             }
         }
     }
@@ -392,25 +401,16 @@ void DirectCommit::onSurroundingTextUpdated() {
     // text without sending Reset. If the text before the cursor no longer
     // matches our current word well after our last edit, reset the word state.
     if (!waiting_ && !replaying_ && !committedStr_.empty() &&
-        lastCommitAt_ != 0 &&
+        hasValidBeforeCursor && lastCommitAt_ != 0 &&
         now(CLOCK_MONOTONIC) - lastCommitAt_ > SelfResetIgnoreWindowUsec) {
-        const auto &text = surrounding.text();
-        const auto length = utf8::lengthValidated(text);
-        const auto cursor = surrounding.cursor();
-        if (length != utf8::INVALID_LENGTH && cursor <= length) {
-            const auto cursorBytes =
-                utf8::ncharByteLength(text.begin(), cursor);
-            if (cursorBytes >= 0) {
-                const std::string_view beforeCursor(
-                    text.data(), static_cast<size_t>(cursorBytes));
-                const bool matches =
-                    surrounding.cursor() == surrounding.anchor() &&
-                    beforeCursor.size() >= committedStr_.size() &&
-                    beforeCursor.ends_with(committedStr_);
-                if (!matches && resetState_) {
-                    resetState_();
-                }
-            }
+        const bool emptyHelperTextarea =
+            beforeCursor.empty() && !surroundingMatchedCurrentWord_;
+        const bool matches = emptyHelperTextarea ||
+                             (surrounding.cursor() == surrounding.anchor() &&
+                              beforeCursor.size() >= committedStr_.size() &&
+                              beforeCursor.ends_with(committedStr_));
+        if (!matches && resetState_) {
+            resetState_();
         }
     }
 }
@@ -442,7 +442,8 @@ bool DirectCommit::handleClientReset() {
     }
     // Only trust surrounding text to prove an external cursor move if a fresh
     // update had already arrived after our last edit AND does not merely match
-    // an in-flight prefix from an earlier keystroke.
+    // an in-flight prefix from an earlier keystroke (or an xterm.js helper
+    // textarea that always clears its value to "").
     if (hadFreshSurrounding) {
         const auto &surrounding = ic_->surroundingText();
         if (surrounding.isValid()) {
@@ -455,9 +456,12 @@ bool DirectCommit::handleClientReset() {
                 if (cursorBytes >= 0) {
                     const std::string_view beforeCursor(
                         text.data(), static_cast<size_t>(cursorBytes));
+                    const bool emptyHelperTextarea =
+                        beforeCursor.empty() && !surroundingMatchedCurrentWord_;
                     const bool matchesCommitted =
-                        surrounding.cursor() == surrounding.anchor() &&
-                        matchesCommittedOrPrefix(beforeCursor, committedStr_);
+                        emptyHelperTextarea ||
+                        (surrounding.cursor() == surrounding.anchor() &&
+                         matchesCommittedOrPrefix(beforeCursor, committedStr_));
                     if (!matchesCommitted) {
                         return true;
                     }
