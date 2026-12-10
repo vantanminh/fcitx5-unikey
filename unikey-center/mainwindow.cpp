@@ -15,7 +15,8 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
-#include <QFormLayout>
+#include <QFrame>
+#include <QGridLayout>
 #include <QGroupBox>
 #include <QHBoxLayout>
 #include <QHeaderView>
@@ -29,6 +30,7 @@
 #include <QProcess>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollArea>
 #include <QStackedWidget>
 #include <QStandardPaths>
 #include <QSysInfo>
@@ -107,6 +109,67 @@ QString escapeIni(QString value) {
     value.replace(QStringLiteral("\n"), QStringLiteral("\\n"));
     value.replace(QStringLiteral("\t"), QStringLiteral("\\t"));
     return value;
+}
+
+QFrame *settingsCard(const QString &title, const QString &description,
+                     QWidget *parent, QVBoxLayout **body) {
+    auto *card = new QFrame(parent);
+    card->setObjectName(QStringLiteral("settingsCard"));
+    auto *layout = new QVBoxLayout(card);
+    layout->setContentsMargins(18, 16, 18, 16);
+    layout->setSpacing(12);
+
+    auto *titleLabel = new QLabel(title, card);
+    titleLabel->setObjectName(QStringLiteral("settingsCardTitle"));
+    layout->addWidget(titleLabel);
+
+    if (!description.isEmpty()) {
+        auto *descriptionLabel = new QLabel(description, card);
+        descriptionLabel->setObjectName(QStringLiteral("settingsCardHint"));
+        descriptionLabel->setWordWrap(true);
+        layout->addWidget(descriptionLabel);
+    }
+    *body = layout;
+    return card;
+}
+
+QWidget *settingsField(const QString &label, QWidget *editor,
+                       const QString &hint) {
+    auto *wrap = new QWidget;
+    wrap->setObjectName(QStringLiteral("settingsField"));
+    auto *layout = new QVBoxLayout(wrap);
+    layout->setContentsMargins(12, 10, 12, 10);
+    layout->setSpacing(5);
+
+    auto *labelWidget = new QLabel(label, wrap);
+    labelWidget->setObjectName(QStringLiteral("settingsFieldLabel"));
+    layout->addWidget(labelWidget);
+    layout->addWidget(editor);
+
+    if (!hint.isEmpty()) {
+        auto *hintWidget = new QLabel(hint, wrap);
+        hintWidget->setObjectName(QStringLiteral("settingsFieldHint"));
+        hintWidget->setWordWrap(true);
+        layout->addWidget(hintWidget);
+    }
+    return wrap;
+}
+
+QWidget *settingsCheckRow(QCheckBox *check, const QString &hint) {
+    auto *row = new QWidget;
+    row->setObjectName(QStringLiteral("settingsCheckRow"));
+    auto *layout = new QVBoxLayout(row);
+    layout->setContentsMargins(10, 6, 10, 6);
+    layout->setSpacing(2);
+    check->setObjectName(QStringLiteral("settingsCheck"));
+    layout->addWidget(check);
+
+    auto *hintLabel = new QLabel(hint, row);
+    hintLabel->setObjectName(QStringLiteral("settingsCheckHint"));
+    hintLabel->setWordWrap(true);
+    hintLabel->setContentsMargins(27, 0, 0, 0);
+    layout->addWidget(hintLabel);
+    return row;
 }
 
 } // namespace
@@ -352,6 +415,83 @@ QProgressBar {
     color: transparent;
 }
 QProgressBar::chunk { background: #2563eb; border-radius: 6px; }
+QScrollArea#settingsScroll {
+    background: transparent;
+    border: none;
+}
+QWidget#settingsContent { background: transparent; }
+QFrame#settingsHero {
+    background: qlineargradient(x1:0, y1:0, x2:1, y2:1,
+        stop:0 #eff6ff, stop:0.62 #eef2ff, stop:1 #f0fdf4);
+    border: 1px solid #bfdbfe;
+    border-radius: 16px;
+}
+QLabel#settingsBadge {
+    background: #dbeafe;
+    border: 1px solid #93c5fd;
+    border-radius: 12px;
+    color: #1d4ed8;
+    font-size: 8pt;
+    font-weight: 700;
+    padding: 5px 10px;
+}
+QFrame#settingsCard {
+    background: white;
+    border: 1px solid #e4e7ec;
+    border-radius: 16px;
+}
+QLabel#settingsCardTitle {
+    color: #101828;
+    font-size: 11pt;
+    font-weight: 700;
+}
+QLabel#settingsCardHint {
+    color: #667085;
+    font-size: 9pt;
+    margin-bottom: 2px;
+}
+QWidget#settingsField {
+    background: #f8fafc;
+    border: 1px solid #edf0f5;
+    border-radius: 10px;
+}
+QLabel#settingsFieldLabel {
+    color: #344054;
+    font-size: 9pt;
+    font-weight: 700;
+}
+QLabel#settingsFieldHint {
+    color: #667085;
+    font-size: 8pt;
+}
+QWidget#settingsCheckRow {
+    background: transparent;
+    border-radius: 9px;
+}
+QWidget#settingsCheckRow:hover { background: #f8fafc; }
+QCheckBox#settingsCheck {
+    color: #1d2939;
+    font-weight: 600;
+    spacing: 8px;
+}
+QLabel#settingsCheckHint {
+    color: #667085;
+    font-size: 8pt;
+}
+QScrollBar:vertical {
+    background: transparent;
+    border: none;
+    width: 10px;
+    margin: 2px;
+}
+QScrollBar::handle:vertical {
+    background: #cbd5e1;
+    border-radius: 5px;
+    min-height: 32px;
+}
+QScrollBar::handle:vertical:hover { background: #94a3b8; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 QTabWidget::pane { border: none; }
 )"));
 }
@@ -445,85 +585,208 @@ QWidget *MainWindow::buildOverviewTab() {
 QWidget *MainWindow::buildSettingsTab() {
     auto *page = new QWidget(this);
     auto *layout = new QVBoxLayout(page);
-    layout->setContentsMargins(24, 24, 24, 24);
-    layout->setSpacing(14);
+    layout->setContentsMargins(24, 24, 24, 20);
+    layout->setSpacing(12);
 
+    auto *header = new QHBoxLayout;
     auto *title = new QLabel(
         QStringLiteral("<h1 style='margin:0;color:#101828'>Cài đặt gõ</h1>"
-                       "<p style='color:#667085'>Tùy chỉnh kiểu gõ, chế độ "
-                       "commit và hành vi tiếng Việt.</p>"),
+                       "<p style='color:#667085;margin-top:4px'>Điều chỉnh "
+                       "trải nghiệm gõ tiếng Việt theo cách trực quan và an "
+                       "toàn cho từng ứng dụng.</p>"),
         page);
     title->setTextFormat(Qt::RichText);
-    layout->addWidget(title);
+    header->addWidget(title, 1);
 
-    auto *formCard = new QGroupBox(QStringLiteral("Tùy chọn chính"), page);
-    auto *form = new QFormLayout(formCard);
-    form->setContentsMargins(14, 10, 14, 12);
-    form->setSpacing(10);
-
-    inputMethodBox_ = new QComboBox(formCard);
-    inputMethodBox_->addItems(inputMethods);
-    charsetBox_ = new QComboBox(formCard);
-    charsetBox_->addItems(charsets);
-    inputModeBox_ = new QComboBox(formCard);
-    inputModeBox_->addItems(inputModes);
-    preeditStyleBox_ = new QComboBox(formCard);
-    preeditStyleBox_->addItems(preeditStyles);
-    directDelaySpin_ = new QSpinBox(formCard);
-    directDelaySpin_->setRange(0, 500);
-    directDelaySpin_->setSuffix(QStringLiteral(" ms"));
-    modeSwitchKeyEdit_ = new QLineEdit(formCard);
-    restoreKeyEdit_ = new QLineEdit(formCard);
-
-    form->addRow(QStringLiteral("Kiểu gõ"), inputMethodBox_);
-    form->addRow(QStringLiteral("Bảng mã"), charsetBox_);
-    form->addRow(QStringLiteral("Chế độ nhập"), inputModeBox_);
-    form->addRow(QStringLiteral("Kiểu preedit"), preeditStyleBox_);
-    form->addRow(QStringLiteral("Độ trễ backspace"), directDelaySpin_);
-    form->addRow(QStringLiteral("Phím đổi chế độ"), modeSwitchKeyEdit_);
-    form->addRow(QStringLiteral("Phím khôi phục phím gốc"), restoreKeyEdit_);
-    layout->addWidget(formCard);
-
-    auto *behaviorCard = new QGroupBox(QStringLiteral("Hành vi"), page);
-    auto *behaviorLayout = new QVBoxLayout(behaviorCard);
-    smartModeCheck_ = new QCheckBox(
-        QStringLiteral("Tự nhận diện ô mật khẩu, URL, email, số và terminal"),
-        behaviorCard);
-    spellCheck_ =
-        new QCheckBox(QStringLiteral("Kiểm tra chính tả"), behaviorCard);
-    macroCheck_ = new QCheckBox(QStringLiteral("Bật macro"), behaviorCard);
-    processWCheck_ =
-        new QCheckBox(QStringLiteral("Xử lý W ở đầu từ"), behaviorCard);
-    autoRestoreCheck_ = new QCheckBox(
-        QStringLiteral("Tự khôi phục phím với từ không hợp lệ"), behaviorCard);
-    modernStyleCheck_ =
-        new QCheckBox(QStringLiteral("Dùng kiểu mới oà, uý"), behaviorCard);
-    freeMarkingCheck_ =
-        new QCheckBox(QStringLiteral("Cho phép gõ tự do"), behaviorCard);
-    surroundingTextCheck_ = new QCheckBox(
-        QStringLiteral("Khôi phục trạng thái từ surrounding text"),
-        behaviorCard);
-    modifySurroundingCheck_ =
-        new QCheckBox(QStringLiteral("Cho phép sửa chữ đã commit (thử nghiệm)"),
-                      behaviorCard);
-    for (auto *check :
-         {smartModeCheck_, spellCheck_, macroCheck_, processWCheck_,
-          autoRestoreCheck_, modernStyleCheck_, freeMarkingCheck_,
-          surroundingTextCheck_, modifySurroundingCheck_}) {
-        behaviorLayout->addWidget(check);
-    }
-    layout->addWidget(behaviorCard);
-
-    auto *buttons = new QHBoxLayout;
+    auto *reloadButton = new QPushButton(QStringLiteral("Tải lại"), page);
     auto *saveButton =
         new QPushButton(QStringLiteral("Lưu và khởi động lại Fcitx"), page);
     saveButton->setObjectName(QStringLiteral("primaryButton"));
-    auto *reloadButton = new QPushButton(QStringLiteral("Tải lại"), page);
-    buttons->addStretch();
-    buttons->addWidget(reloadButton);
-    buttons->addWidget(saveButton);
-    layout->addLayout(buttons);
-    layout->addStretch();
+    header->addWidget(reloadButton, 0, Qt::AlignTop);
+    header->addWidget(saveButton, 0, Qt::AlignTop);
+    layout->addLayout(header);
+
+    auto *scroll = new QScrollArea(page);
+    scroll->setObjectName(QStringLiteral("settingsScroll"));
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidgetResizable(true);
+    layout->addWidget(scroll, 1);
+
+    auto *content = new QWidget;
+    content->setObjectName(QStringLiteral("settingsContent"));
+    scroll->setWidget(content);
+    auto *contentLayout = new QVBoxLayout(content);
+    contentLayout->setContentsMargins(2, 2, 2, 10);
+    contentLayout->setSpacing(14);
+
+    auto *hero = new QFrame(content);
+    hero->setObjectName(QStringLiteral("settingsHero"));
+    auto *heroLayout = new QHBoxLayout(hero);
+    heroLayout->setContentsMargins(18, 16, 18, 16);
+    heroLayout->setSpacing(16);
+    auto *heroText = new QLabel(
+        QStringLiteral(
+            "<div style='font-size:12pt;font-weight:700;color:#1e3a8a'>"
+            "Thiết lập khuyến nghị cho Fedora</div>"
+            "<div style='color:#475467;margin-top:4px'>Ưu tiên "
+            "Surrounding Text, commit trực tiếp và chế độ thích "
+            "ứng để giảm gạch chân, giữ autocomplete và bảo vệ ô "
+            "mật khẩu.</div>"),
+        hero);
+    heroText->setTextFormat(Qt::RichText);
+    heroText->setWordWrap(true);
+    heroLayout->addWidget(heroText, 1);
+    auto *badge = new QLabel(QStringLiteral("Khuyến nghị"), hero);
+    badge->setObjectName(QStringLiteral("settingsBadge"));
+    badge->setAlignment(Qt::AlignCenter);
+    heroLayout->addWidget(badge, 0, Qt::AlignTop);
+    contentLayout->addWidget(hero);
+
+    inputMethodBox_ = new QComboBox;
+    inputMethodBox_->addItems(inputMethods);
+    charsetBox_ = new QComboBox;
+    charsetBox_->addItems(charsets);
+    inputModeBox_ = new QComboBox;
+    inputModeBox_->addItems(inputModes);
+    preeditStyleBox_ = new QComboBox;
+    preeditStyleBox_->addItems(preeditStyles);
+    directDelaySpin_ = new QSpinBox;
+    directDelaySpin_->setRange(0, 500);
+    directDelaySpin_->setSuffix(QStringLiteral(" ms"));
+    modeSwitchKeyEdit_ = new QLineEdit;
+    restoreKeyEdit_ = new QLineEdit;
+
+    QVBoxLayout *basicBody = nullptr;
+    auto *basicCard = settingsCard(
+        QStringLiteral("Thiết lập nền tảng"),
+        QStringLiteral("Các lựa chọn quyết định cách Unikey xử lý ký tự và "
+                       "tương tác với ứng dụng."),
+        content, &basicBody);
+    auto *basicGrid = new QGridLayout;
+    basicGrid->setHorizontalSpacing(12);
+    basicGrid->setVerticalSpacing(12);
+    basicGrid->setColumnStretch(0, 1);
+    basicGrid->setColumnStretch(1, 1);
+    basicGrid->addWidget(
+        settingsField(QStringLiteral("Kiểu gõ"), inputMethodBox_,
+                      QStringLiteral("Telex là lựa chọn phổ biến và dễ dùng "
+                                     "nhất cho đa số người dùng.")),
+        0, 0);
+    basicGrid->addWidget(
+        settingsField(QStringLiteral("Bảng mã"), charsetBox_,
+                      QStringLiteral("Unicode phù hợp với hầu hết ứng dụng "
+                                     "hiện đại trên Linux.")),
+        0, 1);
+    basicGrid->addWidget(
+        settingsField(QStringLiteral("Chế độ nhập"), inputModeBox_,
+                      QStringLiteral("Chọn cách Unikey chỉnh sửa chữ đã nhập "
+                                     "trong từng môi trường.")),
+        1, 0);
+    basicGrid->addWidget(
+        settingsField(QStringLiteral("Kiểu preedit"), preeditStyleBox_,
+                      QStringLiteral("Chỉ ảnh hưởng khi chế độ Pre-edit đang "
+                                     "được sử dụng.")),
+        1, 1);
+    basicGrid->addWidget(
+        settingsField(QStringLiteral("Độ trễ backspace"), directDelaySpin_,
+                      QStringLiteral("Tăng nhẹ nếu ứng dụng xử lý BackSpace "
+                                     "chậm hoặc bỏ sót ký tự.")),
+        2, 0);
+    basicBody->addLayout(basicGrid);
+    contentLayout->addWidget(basicCard);
+
+    smartModeCheck_ = new QCheckBox(
+        QStringLiteral("Tự nhận diện ô mật khẩu, URL, email, số và terminal"));
+    macroCheck_ = new QCheckBox(QStringLiteral("Bật macro"));
+    surroundingTextCheck_ = new QCheckBox(
+        QStringLiteral("Khôi phục trạng thái từ surrounding text"));
+    modifySurroundingCheck_ =
+        new QCheckBox(QStringLiteral("Cho phép sửa chữ đã commit"));
+    spellCheck_ = new QCheckBox(QStringLiteral("Kiểm tra chính tả"));
+    processWCheck_ = new QCheckBox(QStringLiteral("Xử lý W ở đầu từ"));
+    autoRestoreCheck_ =
+        new QCheckBox(QStringLiteral("Tự khôi phục phím với từ không hợp lệ"));
+    modernStyleCheck_ = new QCheckBox(QStringLiteral("Dùng kiểu mới oà, uý"));
+    freeMarkingCheck_ = new QCheckBox(QStringLiteral("Cho phép gõ tự do"));
+
+    auto *columns = new QHBoxLayout;
+    columns->setSpacing(14);
+
+    QVBoxLayout *typingBody = nullptr;
+    auto *typingCard = settingsCard(
+        QStringLiteral("Hành vi tiếng Việt"),
+        QStringLiteral("Điều chỉnh quy tắc dấu, chính tả và khôi phục khi gõ."),
+        content, &typingBody);
+    typingBody->addWidget(settingsCheckRow(
+        spellCheck_,
+        QStringLiteral("Ngăn các tổ hợp phụ âm và dấu không hợp lệ trong "
+                       "tiếng Việt.")));
+    typingBody->addWidget(settingsCheckRow(
+        processWCheck_,
+        QStringLiteral("Cho phép Telex biến W thành Ư/Ơ khi đứng ở đầu từ.")));
+    typingBody->addWidget(settingsCheckRow(
+        autoRestoreCheck_,
+        QStringLiteral("Giữ nguyên chữ gốc nếu chuỗi không tạo thành từ tiếng "
+                       "Việt hợp lệ.")));
+    typingBody->addWidget(settingsCheckRow(
+        modernStyleCheck_,
+        QStringLiteral("Đặt dấu theo kiểu mới trong các từ như oà và uý.")));
+    typingBody->addWidget(settingsCheckRow(
+        freeMarkingCheck_,
+        QStringLiteral("Cho phép thêm dấu ở vị trí linh hoạt khi gõ nhanh.")));
+    typingBody->addStretch();
+    columns->addWidget(typingCard, 1);
+
+    QVBoxLayout *compatBody = nullptr;
+    auto *compatCard = settingsCard(
+        QStringLiteral("Tương thích ứng dụng"),
+        QStringLiteral("Tự thích ứng với trình duyệt, terminal và các ô nhập "
+                       "liệu nhạy cảm."),
+        content, &compatBody);
+    compatBody->addWidget(settingsCheckRow(
+        smartModeCheck_,
+        QStringLiteral("Tự chuyển sang chế độ an toàn trong terminal, ô URL, "
+                       "email, số và mật khẩu.")));
+    compatBody->addWidget(settingsCheckRow(
+        macroCheck_,
+        QStringLiteral("Thay cụm từ viết tắt bằng nội dung đã đặt trong "
+                       "trang Macro.")));
+    compatBody->addWidget(settingsCheckRow(
+        surroundingTextCheck_,
+        QStringLiteral("Đọc chữ xung quanh con trỏ để tiếp tục sửa từ đã "
+                       "nhập khi ứng dụng hỗ trợ.")));
+    compatBody->addWidget(settingsCheckRow(
+        modifySurroundingCheck_,
+        QStringLiteral("Cho phép engine sửa lại chữ đã commit; hữu ích trong "
+                       "Chrome nhưng vẫn là tùy chọn thử nghiệm.")));
+    compatBody->addStretch();
+    columns->addWidget(compatCard, 1);
+    contentLayout->addLayout(columns);
+
+    QVBoxLayout *shortcutBody = nullptr;
+    auto *shortcutCard = settingsCard(
+        QStringLiteral("Phím tắt"),
+        QStringLiteral("Dùng tên phím theo cú pháp cấu hình Unikey/Fcitx."),
+        content, &shortcutBody);
+    auto *shortcutGrid = new QGridLayout;
+    shortcutGrid->setHorizontalSpacing(12);
+    shortcutGrid->setVerticalSpacing(12);
+    shortcutGrid->setColumnStretch(0, 1);
+    shortcutGrid->setColumnStretch(1, 1);
+    shortcutGrid->addWidget(
+        settingsField(QStringLiteral("Phím đổi chế độ"), modeSwitchKeyEdit_,
+                      QStringLiteral("Ví dụ Control+asciitilde để bật/tắt "
+                                     "tiếng Việt nhanh.")),
+        0, 0);
+    shortcutGrid->addWidget(
+        settingsField(QStringLiteral("Phím khôi phục phím gốc"),
+                      restoreKeyEdit_,
+                      QStringLiteral("Khôi phục tổ hợp vừa nhập về đúng chữ "
+                                     "thô ban đầu.")),
+        0, 1);
+    shortcutBody->addLayout(shortcutGrid);
+    contentLayout->addWidget(shortcutCard);
+    contentLayout->addStretch();
 
     connect(saveButton, &QPushButton::clicked, this, [this]() {
         saveConfig();
