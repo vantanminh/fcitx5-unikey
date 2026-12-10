@@ -2121,13 +2121,33 @@ void testDirectCommitCorrectionDelay(
 
         // Browser corrections first commit a temporary space to clear the
         // inline completion selection. The replacement is intentionally delayed
-        // until deletion/selection has had time to reach the client. This
+        // until forwarded deletion has had time to reach the client. This
         // ordering is what prevents Chrome from keeping the old "a" and
         // producing "aâ".
-        testfrontend->call<ITestFrontend::pushCommitExpectation>("a");
-        testfrontend->call<ITestFrontend::pushCommitExpectation>(" ");
-        testfrontend->call<ITestFrontend::pushCommitExpectation>("â");
-        for (const char *key : {"a", "a"}) {
+        for (int round = 0; round < 2; ++round) {
+            testfrontend->call<ITestFrontend::pushCommitExpectation>("a");
+            testfrontend->call<ITestFrontend::pushCommitExpectation>(" ");
+            testfrontend->call<ITestFrontend::pushCommitExpectation>("â");
+            for (const char *key : {"a", "a"}) {
+                testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(key),
+                                                            false);
+            }
+            if (round == 0) {
+                // Browser autocomplete may reset the input context while the
+                // correction is pending. The replacement must be finished
+                // rather than dropped, otherwise typed characters disappear.
+                ic->reset();
+            }
+        }
+
+        // A multi-character correction must not swallow keys typed while the
+        // browser cleanup is still pending: the queued word-break key is
+        // replayed after the replacement and remains in order.
+        ic->reset();
+        for (const char *expect : {"h", "o", "a", " ", "óa", " "}) {
+            testfrontend->call<ITestFrontend::pushCommitExpectation>(expect);
+        }
+        for (const char *key : {"h", "o", "a", "s", "space"}) {
             testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(key), false);
         }
 
