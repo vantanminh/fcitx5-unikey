@@ -30,10 +30,11 @@
 namespace fcitx {
 
 namespace {
-constexpr uint64_t PreDeleteDelayUsec = 20000;
-constexpr uint64_t BrowserCleanupDelayUsec = 10000;
-constexpr uint64_t MinimumPostDeleteDelayUsec = 30000;
-constexpr uint64_t PerBackspaceDelayUsec = 5000;
+constexpr uint64_t CommitSettleDelayUsec = 50000;
+constexpr uint64_t ForwardedDeletePreDelayUsec = 30000;
+constexpr uint64_t BrowserCleanupDelayUsec = 80000;
+constexpr uint64_t MinimumPostDeleteDelayUsec = 20000;
+constexpr uint64_t PerBackspaceDelayUsec = 30000;
 } // namespace
 
 DirectCommit::DirectCommit(UnikeyEngine *engine, InputContext *ic,
@@ -147,6 +148,7 @@ void DirectCommit::update(const std::string &text) {
     if (toDelete == 0) {
         if (!toCommit.empty()) {
             ic_->commitString(toCommit);
+            lastCommitAt_ = now(CLOCK_MONOTONIC);
         }
         return;
     }
@@ -163,19 +165,18 @@ void DirectCommit::update(const std::string &text) {
         return;
     }
 
-    // Browser address bars often keep an autocompletion selection after the
-    // first commit. A plain BackSpace would delete that selection instead of
-    // the character that needs correction. Committing and then removing one
-    // space first clears the selection, matching ibus-bamboo's workaround.
-    browserCleanup_ = ic_->capabilityFlags().test(CapabilityFlag::Url) &&
-                      mode != InputMode::ForwardKeyEventII;
+    browserCleanup_ = (ic_->capabilityFlags().test(CapabilityFlag::Url) ||
+                       browserContext()) &&
+                      (mode == InputMode::SurroundingText ||
+                       mode == InputMode::ForwardKeyEventI ||
+                       mode == InputMode::ForwardKeyEventII);
     browserCleanupCommitted_ = false;
     pendingDeleteCount_ = toDelete + (browserCleanup_ ? 1 : 0);
     pendingDeleteText_ = std::move(deletedText);
     pendingCommit_ = std::move(toCommit);
     waiting_ = true;
     pendingPhase_ = 1;
-    armTimer(PreDeleteDelayUsec);
+    armTimer(browserCleanup_ ? 1000 : preDeleteDelay());
 }
 
 void DirectCommit::forwardBackspace(size_t n) {
@@ -218,7 +219,7 @@ bool DirectCommit::canUseSurroundingDelete() const {
     const auto &text = surrounding.text();
     const auto length = utf8::lengthValidated(text);
     const auto cursor = surrounding.cursor();
-    if (length == utf8::INVALID_LENGTH || cursor < 0 || cursor > length) {
+    if (length == utf8::INVALID_LENGTH || cursor > length) {
         return false;
     }
     const auto cursorBytes = utf8::ncharByteLength(text.begin(), cursor);
@@ -228,6 +229,17 @@ bool DirectCommit::canUseSurroundingDelete() const {
     }
     return text.compare(cursorBytes - pendingDeleteText_.size(),
                         pendingDeleteText_.size(), pendingDeleteText_) == 0;
+}
+
+uint64_t DirectCommit::preDeleteDelay() const {
+    uint64_t delay = ForwardedDeletePreDelayUsec;
+    if (lastCommitAt_ != 0) {
+        const auto elapsed = now(CLOCK_MONOTONIC) - lastCommitAt_;
+        if (elapsed < CommitSettleDelayUsec) {
+            delay += CommitSettleDelayUsec - elapsed;
+        }
+    }
+    return delay;
 }
 
 uint64_t DirectCommit::postDeleteDelay(size_t n) const {
@@ -247,6 +259,22 @@ size_t DirectCommit::performPendingDelete() {
     pendingDeleteCount_ = 0;
 
     auto mode = inputMode();
+    if (browserCleanup_) {
+        // In browsers, prefer explicit surrounding deletion: unlike BackSpace
+        // it cannot consume Chrome's inline completion selection. When the
+        // frontend has no surrounding-text channel, select the temporary
+        // space and outdated text instead so the following commit replaces
+        // them atomically instead of erasing extra characters.
+        if (ic_->capabilityFlags().test(CapabilityFlag::SurroundingText)) {
+            ic_->deleteSurroundingText(-static_cast<int>(count), count);
+        } else {
+            forwardShiftLeft(count);
+            if (pendingCommit_.empty()) {
+                forwardBackspace(1);
+            }
+        }
+        return count;
+    }
     if (mode == InputMode::SurroundingText) {
         if (canUseSurroundingDelete()) {
             ic_->deleteSurroundingText(-static_cast<int>(count), count);
@@ -282,6 +310,7 @@ void DirectCommit::finishPendingNow() {
     if (pendingPhase_ == 1 || pendingPhase_ == 2) {
         if (browserCleanup_ && !browserCleanupCommitted_) {
             ic_->commitString(" ");
+            lastCommitAt_ = now(CLOCK_MONOTONIC);
             browserCleanupCommitted_ = true;
         }
         performPendingDelete();
@@ -297,6 +326,7 @@ void DirectCommit::continuePending() {
     if (pendingPhase_ == 1) {
         if (browserCleanup_ && !browserCleanupCommitted_) {
             ic_->commitString(" ");
+            lastCommitAt_ = now(CLOCK_MONOTONIC);
             browserCleanupCommitted_ = true;
             pendingPhase_ = 2;
             armTimer(BrowserCleanupDelayUsec);
@@ -344,6 +374,7 @@ void DirectCommit::flush() {
     }
     if (!pendingCommit_.empty()) {
         ic_->commitString(pendingCommit_);
+        lastCommitAt_ = now(CLOCK_MONOTONIC);
         pendingCommit_.clear();
     }
     // A replayed key may start waiting again; keys it queues go in front of

@@ -2106,8 +2106,8 @@ void testDirectCommitCorrectionDelay(
         auto *unikey = instance->addonManager().addon("unikey", true);
         FCITX_ASSERT(unikey);
         auto *testfrontend = instance->addonManager().addon("testfrontend");
-        auto uuid =
-            testfrontend->call<ITestFrontend::createInputContext>("testapp");
+        auto uuid = testfrontend->call<ITestFrontend::createInputContext>(
+            "google-chrome");
         auto *ic = instance->inputContextManager().findByUUID(uuid);
         ic->focusIn();
         instance->setCurrentInputMethod(ic, "unikey", false);
@@ -2119,10 +2119,13 @@ void testDirectCommitCorrectionDelay(
         config.setValueByPath("Macro", "False");
         unikey->setConfig(config);
 
-        // The replacement is intentionally delayed until forwarded BackSpace
-        // has had time to reach the client. This ordering is what prevents
-        // Chrome from keeping the old "a" and producing "aâ".
+        // Browser corrections first commit a temporary space to clear the
+        // inline completion selection. The replacement is intentionally delayed
+        // until deletion/selection has had time to reach the client. This
+        // ordering is what prevents Chrome from keeping the old "a" and
+        // producing "aâ".
         testfrontend->call<ITestFrontend::pushCommitExpectation>("a");
+        testfrontend->call<ITestFrontend::pushCommitExpectation>(" ");
         testfrontend->call<ITestFrontend::pushCommitExpectation>("â");
         for (const char *key : {"a", "a"}) {
             testfrontend->call<ITestFrontend::keyEvent>(uuid, Key(key), false);
@@ -2135,7 +2138,7 @@ void testDirectCommitCorrectionDelay(
         const auto start = now(CLOCK_MONOTONIC);
         exitWatcher = instance->eventLoop().addPostEvent(
             [instance, start](EventSource *) {
-                if (now(CLOCK_MONOTONIC) - start < 200000) {
+                if (now(CLOCK_MONOTONIC) - start < 260000) {
                     return true;
                 }
                 instance->eventDispatcher().detach();
